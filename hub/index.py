@@ -67,7 +67,7 @@ class SearchIndex:
             query=models.FusionQuery(fusion=models.Fusion.RRF),
             query_filter=policy, limit=12, with_payload=False,
         )
-        return [str(point.id) for point in result.points]
+        return [(str(point.id), point.score) for point in result.points]
 
     def rank(self, query, rows):
         if not rows:

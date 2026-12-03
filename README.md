@@ -92,3 +92,5 @@ python -m pytest -q
 ## MCP
 
 Локальный MCP-клиент может запустить `python -m hub.mcp_server` через stdio. Задайте процессу `RAG_MCP_AGENT_KEY` и `RAG_MCP_USER_TOKEN`. Для подключения к API на другом адресе задайте `RAG_HUB_URL`. Инструменты поиска, ответа, чтения документа и списка источников обращаются к тому же REST API. Каждому пользователю нужен свой процесс или конфигурация MCP-клиента. [Официальный Python SDK MCP](https://github.com/modelcontextprotocol/python-sdk)
+
+Если на первом запросе Nginx возвращает 504, проверьте, завершилась ли загрузка модели BGE. Для запуска с ранжированием Qdrant без загрузки BGE задайте `RERANKER=rrf` в `.env` и пересоздайте API. Поле `score_type` в этом режиме равно `rrf`. Для включения BGE используйте `RERANKER=bge`.

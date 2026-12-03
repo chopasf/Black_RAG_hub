@@ -68,7 +68,7 @@ def test_hybrid_filters():
                            payload={"text": "Atlas OPS-104", "version_id": version})
         for version, point in ids.items()
     ])
-    assert store.candidates("Atlas OPS-104", {"open"}) == [ids["open"]]
+    assert list(dict(store.candidates("Atlas OPS-104", {"open"}))) == [ids["open"]]
     assert store.candidates("Atlas OPS-104", set()) == []
 
 
@@ -327,3 +327,20 @@ def test_mcp_stdio_exposes_the_rest_operations():
                 }
 
     asyncio.run(asyncio.wait_for(verify(), timeout=12))
+
+
+def test_rrf_mode_uses_qdrant_scores_without_bge(scenario, monkeypatch):
+    client, _, store = scenario
+    monkeypatch.setenv("RERANKER", "rrf")
+
+    def unexpected_rank(*_):
+        pytest.fail("RRF mode must not load the cross-encoder")
+
+    monkeypatch.setattr(store, "rank", unexpected_rank)
+    query = {"query": "OPS-208"}
+    result = client.post("/v1/search", headers=auth("alice"), json=query)
+    assert result.status_code == 200
+    hits = result.json()["hits"]
+    assert hits and hits[0]["score_type"] == "rrf" and hits[0]["score"] > 0
+    denied = client.post("/v1/search", headers=auth("bob"), json=query)
+    assert denied.json()["hits"] == []

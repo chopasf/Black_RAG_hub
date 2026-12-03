@@ -151,9 +151,9 @@ def retrieve(body, identities, details):
     query = mask(body.query, events, "query").strip()
     details["query"] = query
     allowed = current(identities)
-    ids = index().candidates(query, allowed) if query and allowed else []
+    candidates = dict(index().candidates(query, allowed)) if query and allowed else {}
     allowed = current(identities)
-    rows = safe_rows(allowed, ids, events)
+    rows = safe_rows(allowed, candidates, events)
     source_urls = {}
     if rows:
         with engine.connect() as conn:
@@ -166,8 +166,14 @@ def retrieve(body, identities, details):
             row for row in rows
             if task_ids.intersection(re.findall(r"\b[A-Z][A-Z0-9]+-\d+\b", row["text"].upper()))
         ]
-    ranked = index().rank(query, rows) if rows else []
-    minimum_score = float(os.getenv("MIN_RERANK_SCORE", "0"))
+    score_type = "cross_encoder"
+    if os.getenv("RERANKER", "bge") == "rrf":
+        score_type = "rrf"
+        ranked = sorted(((candidates[row["id"]], row) for row in rows), key=lambda hit: hit[0], reverse=True)
+        minimum_score = 0.0
+    else:
+        ranked = index().rank(query, rows) if rows else []
+        minimum_score = float(os.getenv("MIN_RERANK_SCORE", "0"))
     ranked = [(score, row) for score, row in ranked if math.isfinite(score) and score >= minimum_score]
     hits = []
     for score, row in ranked[:body.limit]:
@@ -178,7 +184,7 @@ def retrieve(body, identities, details):
             document_id=doc["id"], version_id=row["version_id"], chunk_id=row["id"],
             text=row["text"], locator=f"Строка {row['line']}",
             url=f"/v1/documents/{doc['id']}?version_id={row['version_id']}&chunk_id={row['id']}",
-            score=score, source_id=doc["source_id"], source_url=source_url if source_url and "[" not in source_url else None,
+            score=score, score_type=score_type, source_id=doc["source_id"], source_url=source_url if source_url and "[" not in source_url else None,
         ))
     return query, active_hits(hits, identities)
 

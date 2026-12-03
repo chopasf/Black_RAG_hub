@@ -6,3 +6,6 @@ model-cache/
 
 web/node_modules/
 web/dist/
+
+.local-certs/
+/compose.override.yaml
