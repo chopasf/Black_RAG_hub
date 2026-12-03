@@ -1,0 +1,189 @@
+"""Load synthetic demo jobs and publish complete versions."""
+
+import argparse
+import hashlib
+from getpass import getpass
+import logging
+import os
+import time
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert
+
+from hub.db import audit, chunks, documents, engine, grants, jobs, principals, sources, versions
+from hub.index import index
+from hub.imports import configured_sources, snapshot
+from hub.masking import RULESET, mask
+
+logger = logging.getLogger(__name__)
+
+def stable_id(*parts):
+    return str(uuid5(NAMESPACE_URL, "/".join(parts)))
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def seed():
+    with engine.begin() as conn:
+        first_start = conn.execute(select(principals.c.id).limit(1)).first() is None
+        for name, kind in (("agent", "agent"), ("alice", "user"), ("bob", "user")):
+            conn.execute(insert(principals).values(
+                id=name, kind=kind, token_hash=digest(f"demo-{name}-local"),
+            ).on_conflict_do_nothing())
+        for source, kind in configured_sources().items():
+            conn.execute(insert(sources).values(id=source, name=source, kind=kind).on_conflict_do_nothing())
+            conn.execute(insert(jobs).values(id=source, status="pending", attempts=0).on_conflict_do_nothing())
+        for role, setting in (
+            ("platform_admin", "RAG_ADMIN_KEY"),
+            ("security", "RAG_SECURITY_KEY"),
+            ("knowledge_owner", "RAG_KNOWLEDGE_KEY"),
+        ):
+            token = os.getenv(setting)
+            if token:
+                conn.execute(insert(principals).values(id=role, kind=role, token_hash=digest(token)).on_conflict_do_update(
+                    index_elements=[principals.c.id], set_={"token_hash": digest(token)},
+                ))
+            else:
+                conn.execute(update(principals).where(principals.c.id == role).values(token_hash=None))
+        if not first_start:
+            return
+        for principal, source in (
+            ("agent", "operations"), ("agent", "internal"),
+            ("alice", "operations"), ("alice", "internal"), ("bob", "operations"),
+            ("agent", "github"), ("alice", "github"), ("bob", "github"),
+            ("agent", "google"), ("alice", "google"),
+            ("agent", "attachment"), ("alice", "attachment"),
+        ):
+            conn.execute(insert(grants).values(principal_id=principal, source_id=source).on_conflict_do_nothing())
+
+
+def publish(conn, source, item):
+    events = []
+    title = mask(item.title, events, "title")
+    cleaned = mask(item.body, events, "body")
+    source_url = mask(item.url, events, "source_url") if item.url else None
+    if source_url and (urlsplit(source_url).scheme != "https" or "[" in source_url):
+        source_url = None
+    document_id = stable_id("document", source, item.external_id)
+    revision = digest("\0".join((item.revision, cleaned, title, source_url or "")))
+    version_id = stable_id(document_id, revision, RULESET)
+    conn.execute(insert(documents).values(
+        id=document_id, source_id=source, external_id=digest(item.external_id),
+    ).on_conflict_do_nothing())
+    current = conn.execute(select(documents.c.published_version).where(
+        documents.c.id == document_id,
+    ).with_for_update()).scalar_one()
+    if current == version_id:
+        return
+    conn.execute(insert(versions).values(
+        id=version_id, document_id=document_id, revision=revision, title=title, rules_version=RULESET, source_url=source_url,
+    ).on_conflict_do_nothing())
+
+    rows = []
+    lines = cleaned.splitlines()
+    for start in range(0, len(lines), 10):
+        section = "\n".join(lines[max(0, start - 1):start + 10]).strip()
+        for offset in range(0, len(section), 1000):
+            rows.append({
+                "id": stable_id(version_id, str(start), str(offset)),
+                "version_id": version_id, "text": section[max(0, offset - 100):offset + 1000],
+                "line": max(0, start - 1) + 1 + section.count("\n", 0, max(0, offset - 100)),
+            })
+    if rows:
+        conn.execute(insert(chunks).values(rows).on_conflict_do_nothing())
+        index().put(rows)
+    conn.execute(update(documents).where(documents.c.id == document_id).values(published_version=version_id))
+    conn.execute(audit.insert().values(
+        request_id=version_id, operation="import", status="published",
+        details={"source_id": source, "fragment_count": len(rows), "masking": events},
+    ))
+
+
+def run_job(kinds=None):
+    with engine.begin() as conn:
+        pending = select(jobs).where(jobs.c.status == "pending")
+        if kinds is not None:
+            pending = pending.where(jobs.c.id.in_(kinds))
+        job = conn.execute(pending.order_by(
+            jobs.c.attempts, jobs.c.id,
+        ).limit(1).with_for_update(skip_locked=True)).mappings().first()
+        if job is None:
+            return False
+        state = "published"
+        try:
+            with conn.begin_nested():
+                for item in snapshot(job["id"]):
+                    publish(conn, job["id"], item)
+        except Exception as error:
+            attempts = job["attempts"] + 1
+            state = "failed" if attempts >= 3 else "pending"
+            conn.execute(audit.insert().values(
+                request_id=stable_id("job", job["id"], str(attempts)),
+                operation="import", status="failed", details={"error_type": type(error).__name__},
+            ))
+        conn.execute(update(jobs).where(jobs.c.id == job["id"]).values(
+            status=state, attempts=job["attempts"] + 1,
+        ))
+        logger.info("source=%s status=%s attempt=%s", job["id"], state, job["attempts"] + 1)
+        return True
+
+
+def unpublish(document_id):
+    """Clear the PostgreSQL pointer before removing points. Safe to retry."""
+    with engine.begin() as conn:
+        result = conn.execute(update(documents).where(
+            documents.c.id == document_id,
+        ).values(published_version=None))
+        if not result.rowcount:
+            raise ValueError("unknown_document")
+        conn.execute(audit.insert().values(
+            request_id=str(uuid4()), operation="unpublish", status="allow",
+            details={"document_id": document_id},
+        ))
+    with engine.begin() as conn:
+        current = conn.execute(select(documents.c.published_version).where(
+            documents.c.id == document_id,
+        ).with_for_update()).scalar_one()
+        retired = list(conn.scalars(select(versions.c.id).where(versions.c.document_id == document_id)))
+        index().remove_versions([version for version in retired if version != current])
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.getLogger().setLevel(logging.WARNING)
+    logger.setLevel(logging.INFO)
+    parser = argparse.ArgumentParser()
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--requeue", choices=configured_sources())
+    actions.add_argument("--create-principal", nargs=2, metavar=("ID", "KIND"))
+    actions.add_argument("--unpublish", type=UUID)
+    args = parser.parse_args()
+    if args.create_principal:
+        principal_id, kind = args.create_principal
+        if kind not in {"agent", "user"} or not principal_id or len(principal_id) > 128:
+            parser.error("Use a principal ID and one kind: agent or user")
+        secret = getpass("Token: ")
+        if len(secret) < 24:
+            parser.error("Use a token of at least 24 characters")
+        with engine.begin() as conn:
+            conn.execute(principals.insert().values(id=principal_id, kind=kind, token_hash=digest(secret)))
+        return
+    if args.requeue:
+        with engine.begin() as conn:
+            conn.execute(update(jobs).where(jobs.c.id == args.requeue).values(status="pending", attempts=0))
+        return
+    if args.unpublish:
+        unpublish(str(args.unpublish))
+        return
+    index().initialize()
+    seed()
+    while True:
+        time.sleep(2 if run_job() else 5)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,14 @@
+{
+  "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "tree": {
+    "truncated": false,
+    "tree": [
+      {"path": "README.md", "mode": "100644", "type": "blob", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+      {"path": "docs/adr/001.md", "mode": "100644", "type": "blob", "sha": "cccccccccccccccccccccccccccccccccccccccc"}
+    ]
+  },
+  "files": {
+    "README.md": "# Atlas\nOPS-104 documents the Atlas failover procedure.",
+    "docs/adr/001.md": "# ADR-001\nThe Atlas worker uses a dedicated standby node."
+  }
+}
