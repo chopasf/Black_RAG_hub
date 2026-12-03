@@ -6,15 +6,18 @@ from getpass import getpass
 import logging
 import os
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from hub.db import audit, chunks, documents, engine, grants, jobs, principals, sources, versions
+from hub.db import audit, chunks, documents, engine, grants, jobs, principals, sources, uploads, versions
 from hub.index import index
-from hub.imports import configured_sources, snapshot
+from hub.connectors import ImportedDocument
+from hub.imports import FILE_EXTENSIONS, configured_sources, file_document, snapshot
 from hub.masking import RULESET, mask
 
 logger = logging.getLogger(__name__)
@@ -103,6 +106,23 @@ def publish(conn, source, item):
     ))
 
 
+def import_items(conn, source_id):
+    if not source_id.startswith("upload-"):
+        return snapshot(source_id)
+    row = conn.execute(select(uploads, sources.c.name).join(
+        sources, sources.c.id == uploads.c.job_id,
+    ).where(uploads.c.job_id == source_id)).mappings().one()
+    if row["extension"] not in FILE_EXTENSIONS:
+        raise ValueError("unsupported_file")
+    with TemporaryDirectory(prefix="rag-upload-") as directory:
+        path = Path(directory) / ("upload" + row["extension"])
+        path.write_bytes(row["content"])
+        parsed = file_document(path)
+    if not parsed.body.strip():
+        raise ValueError("empty_document")
+    return [ImportedDocument(source_id, row["name"], parsed.revision, parsed.body)]
+
+
 def run_job(kinds=None):
     with engine.begin() as conn:
         pending = select(jobs).where(jobs.c.status == "pending")
@@ -116,7 +136,7 @@ def run_job(kinds=None):
         state = "published"
         try:
             with conn.begin_nested():
-                for item in snapshot(job["id"]):
+                for item in import_items(conn, job["id"]):
                     publish(conn, job["id"], item)
         except Exception as error:
             attempts = job["attempts"] + 1
@@ -125,6 +145,8 @@ def run_job(kinds=None):
                 request_id=stable_id("job", job["id"], str(attempts)),
                 operation="import", status="failed", details={"error_type": type(error).__name__},
             ))
+        if state != "pending" and job["id"].startswith("upload-"):
+            conn.execute(uploads.delete().where(uploads.c.job_id == job["id"]))
         conn.execute(update(jobs).where(jobs.c.id == job["id"]).values(
             status=state, attempts=job["attempts"] + 1,
         ))

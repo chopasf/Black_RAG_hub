@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
-type Source = { id: string; kind: string; status: string | null; attempts: number | null };
+type Source = { id: string; name: string; kind: string; status: string | null; attempts: number | null };
 type Grant = { principal_id: string; source_id: string };
 type Matrix = { subjects: { id: string; kind: string }[]; sources: string[]; grants: Grant[] };
 type Audit = {
@@ -26,6 +26,7 @@ export default function Admin() {
   const [masked, setMasked] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState("");
   const [dimension, setDimension] = useState("agent");
 
   async function load<T>(path: string, method = "GET", body?: unknown): Promise<T | undefined> {
@@ -65,6 +66,46 @@ export default function Admin() {
     });
   }
 
+  async function refreshSources() {
+    const [nextSources, nextMatrix] = await Promise.all([
+      load<Source[]>("sources"), load<Matrix>("grants"),
+    ]);
+    setSources(nextSources);
+    setMatrix(nextMatrix);
+  }
+
+  function upload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const file = new FormData(form).get("document");
+    if (!(file instanceof File) || !file.size) {
+      setError("Выберите непустой файл.");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setError("Файл превышает 10 МБ.");
+      return;
+    }
+    setUploadNotice("");
+    void operate(async () => {
+      const response = await fetch("/v1/admin/uploads", {
+        method: "POST",
+        headers: {
+          "X-Operator-Key": key,
+          "X-Upload-Filename": encodeURIComponent(file.name),
+          "Content-Type": "application/octet-stream",
+        },
+        body: file,
+      });
+      if (response.status === 413) throw new Error("Файл превышает 10 МБ.");
+      if (response.status === 415) throw new Error("Этот формат не поддерживается.");
+      if (!response.ok) throw new Error(`Загрузка не удалась · HTTP ${response.status}`);
+      form.reset();
+      setUploadNotice("Файл принят. После индексации обновите статус и выдайте доступ агенту и пользователю.");
+      await refreshSources();
+    });
+  }
+
   const counts = new Map<string, number>();
   for (const event of events ?? []) {
     const groups = dimension === "source"
@@ -87,18 +128,29 @@ export default function Admin() {
           setSample("");
           setMasked("");
           setError("");
+          setUploadNotice("");
         }} />
         <button disabled={!key || busy}>Загрузить данные</button>
       </form>
       {error && <p role="alert">{error}</p>}
+      {sources && <article>
+        <h2>Загрузка файла</h2>
+        <form onSubmit={upload}>
+          <label htmlFor="document-upload">Документ · TXT, PDF, DOCX, Markdown или HTML · до 10 МБ</label>
+          <input id="document-upload" name="document" type="file" accept=".txt,.pdf,.docx,.md,.html" required disabled={busy} />
+          <button type="submit" disabled={busy}>Загрузить файл</button>
+        </form>
+        {uploadNotice && <p role="status">{uploadNotice}</p>}
+      </article>}
       {sources && <article><h2>Синхронизация</h2>
+        <button type="button" disabled={busy} onClick={() => void operate(refreshSources)}>Обновить статус</button>
         <table><thead><tr><th>Источник</th><th>Тип</th><th>Статус</th><th>Попытки</th></tr></thead>
-          <tbody>{sources.map((source) => <tr key={source.id}><td>{source.id}</td><td>{source.kind}</td>
+          <tbody>{sources.map((source) => <tr key={source.id}><td title={source.id}>{source.name}</td><td>{source.kind}</td>
             <td>{source.status ?? "—"}</td><td>{source.attempts ?? 0}</td></tr>)}</tbody></table>
       </article>}
       {matrix && <article><h2>Доступ к источникам</h2>
         <div className="scroll"><table><thead><tr><th>Принципал</th>
-          {matrix.sources.map((source) => <th key={source}>{source}</th>)}</tr></thead>
+          {matrix.sources.map((source) => <th key={source} title={source}>{sources?.find((item) => item.id === source)?.name ?? source}</th>)}</tr></thead>
           <tbody>{matrix.subjects.map((subject) => <tr key={subject.id}><td>{subject.id} · {subject.kind}</td>
             {matrix.sources.map((source) => <td key={source}><input type="checkbox" disabled={busy}
               aria-label={`Доступ ${subject.id} к ${source}`}

@@ -3,7 +3,7 @@
 import os
 
 from sqlalchemy import (
-    JSON, Column, DateTime, Float, ForeignKey, Integer, MetaData, String, Table,
+    JSON, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, MetaData, String, Table,
     Text, UniqueConstraint, create_engine, func, select,
 )
 
@@ -49,6 +49,13 @@ audit = Table(
 jobs = Table(
     "jobs", metadata, Column("id", String, primary_key=True),
     Column("status", String, nullable=False), Column("attempts", Integer, nullable=False),
+)
+
+uploads = Table(
+    "upload_payloads", metadata,
+    Column("job_id", ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True),
+    Column("extension", String(5), nullable=False),
+    Column("content", LargeBinary, nullable=False),
 )
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://rag:rag@localhost/rag")

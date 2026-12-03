@@ -344,3 +344,35 @@ def test_rrf_mode_uses_qdrant_scores_without_bge(scenario, monkeypatch):
     assert hits and hits[0]["score_type"] == "rrf" and hits[0]["score"] > 0
     denied = client.post("/v1/search", headers=auth("bob"), json=query)
     assert denied.json()["hits"] == []
+
+
+def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
+    from hub.db import uploads
+
+    client, engine, store = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    monkeypatch.setenv("RERANKER", "rrf")
+    worker.seed()
+    headers = {"X-Operator-Key": "synthetic-operator-test-key", "X-Upload-Filename": "upload.txt"}
+    content = b"UPL-764 test guide. Contact synthetic.upload@example.invalid."
+    assert client.post("/v1/admin/uploads", content=content).status_code == 401
+    assert client.post("/v1/admin/uploads", headers={**headers, "X-Upload-Filename": "bad.exe"},
+                       content=content).status_code == 415
+    queued = client.post("/v1/admin/uploads", headers=headers, content=content)
+    assert queued.status_code == 202
+    source = queued.json()["source_id"]
+    assert worker.run_job({source})
+    with engine.begin() as conn:
+        assert conn.execute(uploads.select()).first() is None
+    assert "synthetic.upload@example.invalid" not in repr(store.indexed)
+    query = {"query": "UPL-764"}
+    assert client.post("/v1/answer", headers=auth("alice"), json=query).json()["status"] == "insufficient_evidence"
+    for subject in ("agent", "alice"):
+        assert client.request("PUT", "/v1/admin/grants", headers=headers, json={
+            "subject": subject, "source": source, "allowed": True,
+        }).status_code == 200
+    reply = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert reply["status"] == "ok" and "[EMAIL]" in reply["answer"]
+    url = reply["citations"][0]["url"]
+    assert client.get(url, headers=auth("alice")).status_code == 200
+    assert client.get(url, headers=auth("bob")).status_code == 404

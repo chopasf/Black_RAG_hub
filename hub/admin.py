@@ -1,16 +1,20 @@
 """Administrative operations use separate principals from document readers."""
 
 import hashlib
+from pathlib import PurePath
+from urllib.parse import unquote
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
-from hub.db import audit, engine, grants, jobs, principals, sources
+from hub.db import audit, engine, grants, jobs, principals, sources, uploads
+from hub.imports import FILE_EXTENSIONS
 from hub.masking import RULES, mask
 
 router = APIRouter(prefix="/v1/admin", tags=["Administration"])
@@ -58,6 +62,55 @@ def sync_status(_operator: str = Depends(can_manage)):
             select(sources.c.id, sources.c.name, sources.c.kind, jobs.c.status, jobs.c.attempts)
             .outerjoin(jobs, jobs.c.id == sources.c.id).order_by(sources.c.id)
         ).mappings()]
+
+
+UPLOAD_LIMIT = 10 * 1024 * 1024
+
+
+def enqueue_upload(title, extension, content, operator):
+    source_id = f"upload-{uuid4().hex}"
+    request_id = str(uuid4())
+    with engine.begin() as conn:
+        conn.execute(sources.insert().values(id=source_id, name=title, kind="file"))
+        conn.execute(jobs.insert().values(id=source_id, status="pending", attempts=0))
+        conn.execute(uploads.insert().values(job_id=source_id, extension=extension, content=bytes(content)))
+        conn.execute(audit.insert().values(
+            request_id=request_id, user_id=operator, operation="upload", status="queued",
+            details={"source_id": source_id},
+        ))
+    return {"source_id": source_id, "status": "pending", "request_id": request_id}
+
+
+@router.post("/uploads", status_code=202, openapi_extra={
+    "requestBody": {"required": True, "content": {
+        "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+    }},
+})
+async def upload_file(request: Request, operator: str = Depends(can_manage)):
+    try:
+        filename = unquote(request.headers.get("X-Upload-Filename", ""), errors="strict").strip()
+    except UnicodeError:
+        raise HTTPException(422, "invalid_filename") from None
+    if not filename or len(filename) > 200 or any(c in "/\\" or not c.isprintable() for c in filename):
+        raise HTTPException(422, "invalid_filename")
+    extension = PurePath(filename).suffix.lower()
+    if extension not in FILE_EXTENSIONS:
+        raise HTTPException(415, "unsupported_file_type")
+    try:
+        title = mask(filename)
+    except TimeoutError:
+        raise HTTPException(422, "mask_timeout") from None
+    content = bytearray()
+    async for part in request.stream():
+        if len(content) + len(part) > UPLOAD_LIMIT:
+            raise HTTPException(413, "file_too_large")
+        content.extend(part)
+    if not content:
+        raise HTTPException(422, "empty_file")
+    try:
+        return await run_in_threadpool(enqueue_upload, title, extension, content, operator)
+    except SQLAlchemyError:
+        raise HTTPException(503, "upload_unavailable") from None
 
 
 @router.get("/audit")

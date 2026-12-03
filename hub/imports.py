@@ -13,6 +13,7 @@ import httpx
 from hub.connectors import ImportedDocument, github_documents, google_documents
 
 FIXTURES = Path("fixtures")
+FILE_EXTENSIONS = {".txt", ".pdf", ".docx", ".md", ".html"}
 SOURCE_KINDS = {
     "operations": "file", "internal": "file", "attachment": "file",
     "github": "github", "google": "google_docs",
