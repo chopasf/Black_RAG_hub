@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from hub.admin import router as admin_router
 from hub.db import audit, chunks, engine, principals, sources, versions, visible_documents
-from hub.generation import generate
+from hub.generation import ProviderFailure, generate
 from hub.index import index
 from hub.masking import mask, read_config, rules_from, use_rules
 
@@ -226,6 +226,11 @@ def answer(body: Query, key: str = Depends(agent_key), bearer: HTTPAuthorization
             require_current_mask_rules(details)
             try:
                 completion, usage = generate(query, hits)
+            except ProviderFailure as error:
+                details["provider_error"] = error.reason
+                if error.upstream_status is not None:
+                    details["upstream_status"] = error.upstream_status
+                raise HTTPException(502, "provider_error") from None
             except Exception:
                 raise HTTPException(502, "provider_error") from None
             require_current_mask_rules(details)

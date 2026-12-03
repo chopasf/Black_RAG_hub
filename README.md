@@ -56,7 +56,7 @@ docker compose exec worker python -m hub.worker --requeue operations
 | `GET /v1/sources` | Источники с доступными опубликованными документами |
 | `GET /openapi.json` | Контракт OpenAPI |
 
-Ошибки GigaChat возвращаются как HTTP 502 с `provider_error`. При пустом контексте или некорректных ID цитат возвращается `insufficient_evidence`. Порог переранжирования задаёт `MIN_RERANK_SCORE`. Значение по умолчанию требует калибровки на корпусе.
+Ошибки внешнего провайдера возвращаются как HTTP 502 с `provider_error`. При пустом контексте или некорректных ID цитат возвращается `insufficient_evidence`. Порог переранжирования задаёт `MIN_RERANK_SCORE`. Значение по умолчанию требует калибровки на корпусе.
 
 ## Данные и обработка
 
@@ -75,6 +75,29 @@ docker compose exec worker python -m hub.worker --requeue operations
 Чтобы открыть панель администрирования, задайте в `.env` случайный `RAG_ADMIN_KEY` и пересоздайте воркер. Введите ключ на вкладке «Администрирование». Ключ хранится в браузере только пока вкладка открыта. `RAG_SECURITY_KEY` открывает журнал, тестер и матрицу. `RAG_KNOWLEDGE_KEY` открывает состояние синхронизации.
 
 Для живых источников создавайте отдельные учётные данные. Оператор может создать агента или пользователя командой `docker compose exec worker python -m hub.worker --create-principal ID agent` или с `user` вместо `agent`. Токен вводится скрыто. Затем выдайте доступ нужным принципалам через матрицу.
+
+## OpenRouter
+
+Создайте отдельный API-ключ в кабинете OpenRouter и задайте ему лимит расходов. В локальном `.env` укажите:
+
+```dotenv
+GENERATOR=openrouter
+OPENROUTER_API_KEY=ваш_ключ
+OPENROUTER_MODEL=deepseek/deepseek-v4.1-flash
+```
+
+Первый запуск после обновления кода требует пересборки API:
+
+```bash
+docker compose up -d --wait --build --no-deps api
+docker compose restart web
+```
+
+После изменения только ключа или модели достаточно пересоздать API без сборки, выполнив `docker compose up -d --wait --no-build --no-deps --force-recreate api`, и перезапустить `web`. В чате выберите Алису и спросите про `OPS-208`. Успешный ответ содержит модель и кликабельную цитату. OpenRouter получает очищенный вопрос и разрешённые очищенные фрагменты. Qdrant и E5 остаются локальными. Существующий режим `RERANKER=rrf` можно оставить.
+
+По умолчанию генерация ограничена 1024 токенами, включая токены рассуждения, а для DeepSeek используется низкий уровень рассуждения. Можно задать `OPENROUTER_MAX_OUTPUT_TOKENS` от 128 до 4096. Допустимые тарифы провайдеров по умолчанию ограничены $0.25 за миллион входных и $0.75 за миллион выходных токенов. Изменить потолки можно через `OPENROUTER_MAX_INPUT_PRICE` и `OPENROUTER_MAX_OUTPUT_PRICE`. Лимит бюджета ключа задаётся в кабинете OpenRouter. Для офлайн-режима верните `GENERATOR=mock`. [Модель DeepSeek V4.1 Flash](https://openrouter.ai/deepseek/deepseek-v4.1-flash) · [Ограничение тарифа](https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter/)
+
+При ошибке OpenRouter API возвращает `502 provider_error`. В операторском аудите сохраняются категория и HTTP-код провайдера при наличии. Код 401 указывает на проблему ключа, 402 — на баланс или лимит, 429 — на ограничение частоты. [Ошибки OpenRouter](https://learn.openrouter.ai/courses/first-request/when-a-request-fails)
 
 ## GigaChat
 

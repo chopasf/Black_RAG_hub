@@ -432,3 +432,67 @@ def test_saved_mask_rule_changes_delivery_and_reindexes(scenario, monkeypatch):
         assert conn.scalar(documents.select().with_only_columns(documents.c.published_version).where(
             documents.c.id == new["document_id"],
         )) == new["version_id"]
+
+
+def test_openrouter_request_sends_only_masked_context(scenario, monkeypatch):
+    from hub import generation
+
+    client, _, _ = scenario
+    monkeypatch.setenv("GENERATOR", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-openrouter-key")
+    monkeypatch.setenv("RERANKER", "rrf")
+
+    def transport(url, *, headers, **options):
+        payload = options["json"]
+        assert url == generation.OPENROUTER_URL
+        assert headers["Authorization"] == "Bearer synthetic-openrouter-key"
+        assert options["follow_redirects"] is False
+        assert payload["model"] == "deepseek/deepseek-v4.1-flash"
+        assert payload["max_tokens"] == 1024
+        assert payload["reasoning"]["effort"] == "low"
+        assert payload["provider"] == {"require_parameters": True, "max_price": {"prompt": 0.25, "completion": 0.75}}
+        assert payload["response_format"]["json_schema"]["strict"]
+        body = json.loads(payload["messages"][1]["content"])
+        assert "test.user@example.invalid" not in repr(body)
+        assert "synthetic_key_demo_only_2026" not in repr(body)
+        assert "[EMAIL]" in body["question"]
+        assert "[API_KEY]" in body["excerpts"][0]["text"]
+        completion = Completion(answer="Резервный узел Orion", chunk_ids=[body["excerpts"][0]["id"]])
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "stop", "message": {"content": completion.model_dump_json()}}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52, "cost": 0.00001},
+        })
+
+    monkeypatch.setattr(generation.httpx, "post", transport)
+    response = client.post("/v1/answer", headers=auth("alice"), json={
+        "query": "OPS-208 test.user@example.invalid",
+    })
+    data = response.json()
+    assert data["status"] == "ok" and data["provider"] == "deepseek/deepseek-v4.1-flash"
+    assert data["citations"][0]["source_id"] == "internal"
+
+
+@pytest.mark.parametrize(("status", "reason"), [(401, "upstream_http_error"), (402, "upstream_http_error"),
+                                                 (200, "incomplete_output")])
+def test_openrouter_errors_are_sanitized(scenario, monkeypatch, status, reason):
+    from hub import generation
+
+    client, engine, _ = scenario
+    monkeypatch.setenv("GENERATOR", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-openrouter-key")
+    monkeypatch.setenv("RERANKER", "rrf")
+    monkeypatch.setattr(generation.httpx, "post", lambda url, **_: httpx.Response(
+        status, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "length", "message": {"content": "synthetic-upstream-body"}}],
+        },
+    ))
+    response = client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-208"})
+    assert response.status_code == 502
+    with engine.connect() as conn:
+        event = conn.execute(audit.select().where(
+            audit.c.request_id == response.json()["detail"]["request_id"],
+        )).mappings().one()
+    assert event["details"]["provider_error"] == reason
+    assert event["details"].get("upstream_status") == (status if status != 200 else None)
+    assert "synthetic-upstream-body" not in repr(event)
+    assert "synthetic-openrouter-key" not in repr(event)
