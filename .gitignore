@@ -3,6 +3,9 @@
 __pycache__/
 .pytest_cache/
 model-cache/
+data/uploads/
+secrets/*
+!secrets/.gitkeep
 
 web/node_modules/
 web/dist/

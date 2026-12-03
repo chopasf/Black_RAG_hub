@@ -12,9 +12,11 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from hub.db import audit, chunks, documents, engine, grants, jobs, principals, sources, versions
+from hub.db import (
+    audit, chunks, documents, engine, grants, jobs, principals, source_configs, sources, versions,
+)
 from hub.index import index
-from hub.imports import configured_sources, snapshot
+from hub.imports import configured_sources, snapshot, snapshot_config
 from hub.masking import RULESET, mask
 
 logger = logging.getLogger(__name__)
@@ -113,10 +115,14 @@ def run_job(kinds=None):
         ).limit(1).with_for_update(skip_locked=True)).mappings().first()
         if job is None:
             return False
+        config = conn.execute(select(source_configs.c.config).where(
+            source_configs.c.source_id == job["id"],
+        )).scalar_one_or_none()
         state = "published"
         try:
             with conn.begin_nested():
-                for item in snapshot(job["id"]):
+                items = snapshot_config(config) if config else snapshot(job["id"])
+                for item in items:
                     publish(conn, job["id"], item)
         except Exception as error:
             attempts = job["attempts"] + 1

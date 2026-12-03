@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
-type Source = { id: string; kind: string; status: string | null; attempts: number | null };
+type Source = { id: string; name: string; kind: string; status: string | null; attempts: number | null };
 type Grant = { principal_id: string; source_id: string };
 type Matrix = { subjects: { id: string; kind: string }[]; sources: string[]; grants: Grant[] };
 type Audit = {
@@ -24,9 +24,12 @@ export default function Admin() {
   const [rules, setRules] = useState<Rule[]>();
   const [sample, setSample] = useState("");
   const [masked, setMasked] = useState("");
+  const [uploadFiles, setUploadFiles] = useState<File[]>([]);
+  const [folderUrl, setFolderUrl] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [dimension, setDimension] = useState("agent");
+  const uploadInput = useRef<HTMLInputElement>(null);
 
   async function load<T>(path: string, method = "GET", body?: unknown): Promise<T | undefined> {
     const response = await fetch(`/v1/admin/${path}`, {
@@ -35,8 +38,20 @@ export default function Admin() {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.status === 403 && method === "GET") return undefined;
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      const data = await response.json().catch(() => undefined);
+      throw new Error(typeof data?.detail === "string" ? data.detail : `HTTP ${response.status}`);
+    }
     return response.json();
+  }
+
+  async function refreshCatalog() {
+    const [nextSources, nextMatrix] = await Promise.all([
+      load<Source[]>("sources"),
+      load<Matrix>("grants"),
+    ]);
+    setSources(nextSources);
+    setMatrix(nextMatrix);
   }
 
   async function operate(action: () => Promise<void>) {
@@ -49,6 +64,35 @@ export default function Admin() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function upload(event: FormEvent) {
+    event.preventDefault();
+    void operate(async () => {
+      const body = new FormData();
+      uploadFiles.forEach((file) => body.append("files", file));
+      const response = await fetch("/v1/admin/files", {
+        method: "POST",
+        headers: { "X-Operator-Key": key },
+        body,
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => undefined);
+        throw new Error(typeof data?.detail === "string" ? data.detail : `HTTP ${response.status}`);
+      }
+      setUploadFiles([]);
+      if (uploadInput.current) uploadInput.current.value = "";
+      await refreshCatalog();
+    });
+  }
+
+  function connectFolder(event: FormEvent) {
+    event.preventDefault();
+    void operate(async () => {
+      await load("google-folders", "POST", { url: folderUrl });
+      setFolderUrl("");
+      await refreshCatalog();
+    });
   }
 
   function open(event: FormEvent) {
@@ -92,9 +136,32 @@ export default function Admin() {
       </form>
       {error && <p role="alert">{error}</p>}
       {sources && <article><h2>Синхронизация</h2>
-        <table><thead><tr><th>Источник</th><th>Тип</th><th>Статус</th><th>Попытки</th></tr></thead>
-          <tbody>{sources.map((source) => <tr key={source.id}><td>{source.id}</td><td>{source.kind}</td>
-            <td>{source.status ?? "—"}</td><td>{source.attempts ?? 0}</td></tr>)}</tbody></table>
+        <table><thead><tr><th>Источник</th><th>Тип</th><th>Статус</th><th>Попытки</th><th>Действие</th></tr></thead>
+          <tbody>{sources.map((source) => <tr key={source.id}><td>{source.name}<br /><small>{source.id}</small></td><td>{source.kind}</td>
+            <td>{source.status ?? "—"}</td><td>{source.attempts ?? 0}</td><td><button disabled={busy}
+              onClick={() => void operate(async () => {
+                await load(`sources/${encodeURIComponent(source.id)}/sync`, "POST");
+                await refreshCatalog();
+              })}>Синхронизировать</button></td></tr>)}</tbody></table>
+      </article>}
+      {sources && <article><h2>Добавить файлы</h2>
+        <form onSubmit={upload}>
+          <label htmlFor="knowledge-files">TXT, Markdown, PDF, DOCX или HTML (до 20 МБ на файл, 50 МБ суммарно)</label>
+          <input ref={uploadInput} id="knowledge-files" type="file" multiple
+            accept=".txt,.md,.pdf,.docx,.html" disabled={busy}
+            onChange={(event) => setUploadFiles(Array.from(event.target.files ?? []))} />
+          <button disabled={busy || uploadFiles.length === 0}>Загрузить и проиндексировать</button>
+        </form>
+      </article>}
+      {sources && <article><h2>Подключить Google Drive</h2>
+        <form onSubmit={connectFolder}>
+          <label htmlFor="google-folder">Ссылка на папку или её ID</label>
+          <input id="google-folder" type="text" value={folderUrl} disabled={busy}
+            onChange={(event) => setFolderUrl(event.target.value)}
+            placeholder="https://drive.google.com/drive/folders/..." />
+          <button disabled={busy || !folderUrl.trim()}>Подключить папку</button>
+        </form>
+        <p>Worker должен быть настроен с OAuth credentials только для чтения Drive.</p>
       </article>}
       {matrix && <article><h2>Доступ к источникам</h2>
         <div className="scroll"><table><thead><tr><th>Принципал</th>

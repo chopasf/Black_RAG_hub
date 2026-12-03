@@ -13,6 +13,7 @@ x-backend: &backend
     GIGACHAT_CA_BUNDLE_FILE: ${GIGACHAT_CA_BUNDLE_FILE:-}
   volumes:
     - ./model-cache:/models
+    - uploads:/data/uploads
   depends_on:
     postgres:
       condition: service_healthy
@@ -61,7 +62,12 @@ services:
       GITHUB_REF: ${GITHUB_REF:-main}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GOOGLE_DOC_IDS: ${GOOGLE_DOC_IDS:-}
-      GOOGLE_DRIVE_CREDENTIALS_FILE: ${GOOGLE_DRIVE_CREDENTIALS_FILE:-}
+      GOOGLE_DRIVE_CREDENTIALS_FILE: ${GOOGLE_DRIVE_CREDENTIALS_FILE:-/run/secrets/google-oauth.json}
+      RAG_UPLOAD_DIR: /data/uploads
+    volumes:
+      - ./model-cache:/models
+      - uploads:/data/uploads
+      - ./secrets:/run/secrets:ro
     restart: on-failure
     depends_on:
       api:
@@ -79,3 +85,4 @@ services:
 volumes:
   pg:
   qdrant:
+  uploads:

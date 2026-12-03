@@ -32,7 +32,7 @@ def normalize(body, kind):
     return converter().convert_string(body, InputFormat(kind)).document.export_to_markdown()
 
 
-def file_document(path):
+def file_document(path, title=None):
     raw = path.read_bytes()
     if path.suffix.lower() == ".txt":
         body = raw.decode("utf-8")
@@ -40,7 +40,64 @@ def file_document(path):
         body = converter().convert(path).document.export_to_markdown()
     else:
         raise ValueError("unsupported_file")
-    return ImportedDocument(path.name, path.name, hashlib.sha256(raw).hexdigest(), body)
+    return ImportedDocument(path.name, title or path.name, hashlib.sha256(raw).hexdigest(), body)
+
+
+def google_folder_file_ids(service, folder_id):
+    queue = [folder_id]
+    visited = set()
+    document_ids = []
+    folder_mime = "application/vnd.google-apps.folder"
+    document_mime = "application/vnd.google-apps.document"
+
+    while queue:
+        current = queue.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        page_token = None
+        while True:
+            options = {
+                "q": f"'{current}' in parents and trashed = false",
+                "fields": "nextPageToken,files(id,mimeType)",
+                "pageSize": 1000,
+                "supportsAllDrives": True,
+                "includeItemsFromAllDrives": True,
+            }
+            if page_token:
+                options["pageToken"] = page_token
+            page = service.files().list(**options).execute()
+            for item in page.get("files", []):
+                if item["mimeType"] == folder_mime:
+                    queue.append(item["id"])
+                elif item["mimeType"] == document_mime:
+                    document_ids.append(item["id"])
+            page_token = page.get("nextPageToken")
+            if not page_token:
+                break
+
+    return list(dict.fromkeys(document_ids))
+
+
+def google_folder_snapshot(folder_id):
+    credentials_file = os.getenv("GOOGLE_DRIVE_CREDENTIALS_FILE")
+    if not credentials_file:
+        raise ValueError("google_credentials_not_configured")
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    credentials = Credentials.from_authorized_user_file(
+        credentials_file,
+        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+    )
+    with build("drive", "v3", credentials=credentials, static_discovery=True) as service:
+        records = google_documents(service, google_folder_file_ids(service, folder_id))
+    return [
+        ImportedDocument(
+            doc.external_id, doc.title, doc.revision, normalize(doc.body, "html"), doc.url,
+        )
+        for doc in records
+    ]
 
 
 def github_snapshot():
@@ -140,3 +197,15 @@ def snapshot(source):
             for doc in records
         ]
     return [file_document(FIXTURES / f"{source}.txt")]
+
+
+def snapshot_config(config):
+    if config["type"] == "uploaded_file":
+        stored_name = config["stored_name"]
+        if Path(stored_name).name != stored_name:
+            raise ValueError("invalid_uploaded_file_path")
+        path = Path(os.getenv("RAG_UPLOAD_DIR", "/data/uploads")) / stored_name
+        return [file_document(path, title=config["title"])]
+    if config["type"] == "google_folder":
+        return google_folder_snapshot(config["folder_id"])
+    raise ValueError("unsupported_source_configuration")

@@ -6,12 +6,12 @@ from uuid import uuid4
 import httpx
 import pytest
 from qdrant_client import QdrantClient, models
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.pool import StaticPool
 
 from hub import admin, api, worker
 from hub.connectors import github_documents
-from hub.db import audit, grants, metadata
+from hub.db import audit, grants, jobs, metadata, source_configs
 from hub.generation import Completion
 from hub.index import COLLECTION, SearchIndex
 from hub.masking import PATTERNS, mask
@@ -184,6 +184,101 @@ def test_google_export_transport(monkeypatch):
     assert len(records) == 1
     assert "<table>" in records[0].body
     assert records[0].external_id == "synthetic-atlas"
+
+
+def test_google_folder_file_ids_include_nested_docs_and_pagination():
+    from hub.imports import google_folder_file_ids
+
+    class Request:
+        def __init__(self, value):
+            self.value = value
+
+        def execute(self):
+            return self.value
+
+    class Files:
+        def list(self, **options):
+            parent = options["q"].split("'")[1]
+            if parent == "root" and options.get("pageToken") is None:
+                return Request({
+                    "files": [
+                        {"id": "nested", "mimeType": "application/vnd.google-apps.folder"},
+                        {"id": "doc-root", "mimeType": "application/vnd.google-apps.document"},
+                    ],
+                    "nextPageToken": "next",
+                })
+            if parent == "root":
+                return Request({
+                    "files": [
+                        {"id": "doc-root", "mimeType": "application/vnd.google-apps.document"},
+                        {"id": "ignored", "mimeType": "application/pdf"},
+                    ],
+                })
+            return Request({
+                "files": [{"id": "doc-nested", "mimeType": "application/vnd.google-apps.document"}],
+            })
+
+    class Service:
+        def files(self):
+            return Files()
+
+    assert google_folder_file_ids(Service(), "root") == ["doc-root", "doc-nested"]
+
+
+def test_admin_file_upload_google_folder_and_sync(scenario, tmp_path, monkeypatch):
+    client, engine, _ = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    monkeypatch.setenv("RAG_UPLOAD_DIR", str(tmp_path))
+    worker.seed()
+    headers = {"X-Operator-Key": "synthetic-operator-test-key"}
+
+    response = client.post(
+        "/v1/admin/files",
+        headers=headers,
+        files=[("files", ("guide@example.invalid.txt", b"OPS-900 violet nebula guide", "text/plain"))],
+    )
+    assert response.status_code == 202
+    source_id = response.json()["sources"][0]["id"]
+    assert response.json()["sources"][0]["name"] == "[EMAIL].txt"
+    assert worker.run_job({source_id})
+    assert client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-900"}).json()[
+        "status"
+    ] == "insufficient_evidence"
+
+    with engine.begin() as conn:
+        conn.execute(grants.insert().values(principal_id="agent", source_id=source_id))
+        conn.execute(grants.insert().values(principal_id="alice", source_id=source_id))
+        config = conn.scalar(
+            select(source_configs.c.config).where(source_configs.c.source_id == source_id)
+        )
+        assert config["type"] == "uploaded_file"
+        assert config["title"] == "[EMAIL].txt"
+        assert "guide@example.invalid" not in repr(config)
+        assert conn.scalar(select(jobs.c.status).where(jobs.c.id == source_id)) == "published"
+    assert client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-900"}).json()[
+        "status"
+    ] == "ok"
+
+    folder = client.post(
+        "/v1/admin/google-folders",
+        headers=headers,
+        json={"url": "https://drive.google.com/drive/folders/folder-id-123?usp=sharing"},
+    )
+    assert folder.status_code == 202
+    folder_id = folder.json()["id"]
+    with engine.begin() as conn:
+        config = conn.scalar(
+            select(source_configs.c.config).where(source_configs.c.source_id == folder_id)
+        )
+        assert config == {"type": "google_folder", "folder_id": "folder-id-123"}
+    assert client.post(f"/v1/admin/sources/{folder_id}/sync", headers=headers).status_code == 202
+    assert client.post(
+        "/v1/admin/google-folders", headers=headers, json={"url": "https://example.com/folder"},
+    ).status_code == 422
+    assert client.post(
+        "/v1/admin/files", headers=headers,
+        files=[("files", ("unsafe.exe", b"ignored", "application/octet-stream"))],
+    ).status_code == 415
 
 
 def test_reimport_is_idempotent_and_retries_after_failed_write(scenario, monkeypatch):

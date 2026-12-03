@@ -59,13 +59,16 @@ def google_documents(service, file_ids):
     for file_id in file_ids:
         metadata = service.files().get(
             fileId=file_id, fields="id,name,version,webViewLink,trashed,mimeType",
+            supportsAllDrives=True,
         ).execute()
         if metadata["trashed"]:
             continue
         if metadata["mimeType"] != "application/vnd.google-apps.document":
             raise ValueError("unsupported_google_document")
         html = service.files().export(fileId=file_id, mimeType="text/html").execute()
-        after = service.files().get(fileId=file_id, fields="version,trashed").execute()
+        after = service.files().get(
+            fileId=file_id, fields="version,trashed", supportsAllDrives=True,
+        ).execute()
         if after["trashed"] or metadata["version"] != after["version"]:
             raise ValueError("google_document_changed_during_export")
         results.append(ImportedDocument(

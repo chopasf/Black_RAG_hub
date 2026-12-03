@@ -12,6 +12,11 @@ sources = Table(
     "sources", metadata, Column("id", String, primary_key=True),
     Column("name", String, nullable=False), Column("kind", String, nullable=False),
 )
+source_configs = Table(
+    "source_configs", metadata,
+    Column("source_id", ForeignKey("sources.id"), primary_key=True),
+    Column("config", JSON, nullable=False),
+)
 documents = Table(
     "documents", metadata, Column("id", String, primary_key=True),
     Column("source_id", ForeignKey("sources.id"), nullable=False),

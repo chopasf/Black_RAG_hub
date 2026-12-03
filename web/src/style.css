@@ -31,6 +31,7 @@ small { color: #4a5a73; overflow-wrap: anywhere; }
 nav { display: flex; align-items: center; gap: .75rem; }
 nav button { margin: 0; }
 input[type="password"] { border: 1px solid #8494ac; border-radius: 7px; padding: .5rem; margin-right: .5rem; }
+input[type="file"] { display: block; max-width: 100%; margin: .5rem 0; }
 table { border-collapse: collapse; width: 100%; }
 td, th { text-align: left; padding: .55rem; border-bottom: 1px solid #d5deeb; }
 .scroll { overflow: auto; }
