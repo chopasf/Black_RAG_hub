@@ -9,14 +9,15 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from hub.auth import browser_session, demo_enabled, digest
+from hub.auth import browser_session, demo_enabled, digest, password_hash_for
 from hub.db import (
-    UPLOAD_SOURCE_ID, audit, document_grants, documents, engine, file_uploads, grants, jobs, mask_config,
+    UPLOAD_SOURCE_ID, access_groups, accounts, audit, document_grants, documents, engine, file_uploads,
+    grants, group_members, jobs, mask_config,
     principals, sources, upload_document_id, uploads, versions,
 )
 from hub.imports import FILE_EXTENSIONS
@@ -52,6 +53,7 @@ def authenticate(roles):
 can_review = authenticate({"platform_admin", "security"})
 can_manage = authenticate({"platform_admin", "knowledge_owner"})
 can_change_policy = authenticate({"platform_admin", "security"})
+can_administer = authenticate({"platform_admin"})
 
 
 class MaskSample(BaseModel):
@@ -229,8 +231,10 @@ def test_mask(sample: MaskSample, _operator: str = Depends(can_review)):
 @router.get("/grants")
 def access_matrix(_operator: str = Depends(can_review)):
     with engine.connect() as conn:
-        subjects = conn.execute(select(principals.c.id, principals.c.kind).where(
-            principals.c.kind.in_(("agent", "user")),
+        subjects = conn.execute(select(
+            principals.c.id, principals.c.kind, func.coalesce(access_groups.c.name, principals.c.id).label("name"),
+        ).outerjoin(access_groups, access_groups.c.id == principals.c.id).where(
+            principals.c.kind.in_(("agent", "group")),
         ).order_by(principals.c.id)).mappings()
         return {
             "subjects": [dict(row) for row in subjects],
@@ -243,7 +247,7 @@ def access_matrix(_operator: str = Depends(can_review)):
 def update_grant(body: GrantChange, operator: str = Depends(can_change_policy)):
     with engine.begin() as conn:
         subject = conn.scalar(select(principals.c.id).where(
-            principals.c.id == body.subject, principals.c.kind.in_(("agent", "user")),
+            principals.c.id == body.subject, principals.c.kind.in_(("agent", "group")),
         ))
         source = conn.scalar(select(sources.c.id).where(sources.c.id == body.source))
         if not subject or not source:
@@ -309,7 +313,7 @@ def update_document_policy(
             if found is None:
                 raise HTTPException(404, "document_unavailable")
             valid = set(conn.scalars(select(principals.c.id).where(
-                principals.c.id.in_(requested), principals.c.kind.in_(("agent", "user")),
+                principals.c.id.in_(requested), principals.c.kind.in_(("agent", "group")),
             )))
             if valid != set(requested):
                 raise HTTPException(422, "unknown_reader")
@@ -328,3 +332,118 @@ def update_document_policy(
     except SQLAlchemyError:
         raise HTTPException(503, "policy_unavailable") from None
     return {"request_id": request_id}
+
+
+class GroupCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+
+
+class GroupAssignment(BaseModel):
+    group_id: str = Field(min_length=1, max_length=128)
+
+
+class UserCreate(GroupAssignment):
+    username: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")
+    password: str = Field(min_length=12, max_length=256)
+    role: Literal["user", "platform_admin", "knowledge_owner", "security"] = "user"
+
+
+def audit_admin_change(conn, operator, operation, details):
+    conn.execute(audit.insert().values(
+        request_id=str(uuid4()), user_id=operator, operation=operation, status="allow", details=details,
+    ))
+
+
+def lock_group(conn, group_id):
+    existing = conn.scalar(select(access_groups.c.id).where(
+        access_groups.c.id == group_id,
+    ).with_for_update())
+    if existing is None:
+        raise HTTPException(404, "group_not_found")
+
+
+@router.get("/groups")
+def list_groups(_operator: str = Depends(can_administer)):
+    with engine.connect() as conn:
+        return [dict(row) for row in conn.execute(select(
+            access_groups.c.id, access_groups.c.name, func.count(group_members.c.user_id).label("member_count"),
+        ).outerjoin(group_members, group_members.c.group_id == access_groups.c.id).group_by(
+            access_groups.c.id, access_groups.c.name,
+        ).order_by(access_groups.c.name)).mappings()]
+
+
+@router.post("/groups", status_code=201)
+def create_group(body: GroupCreate, operator: str = Depends(can_administer)):
+    name = body.name.strip()
+    if not name or not name.isprintable():
+        raise HTTPException(422, "invalid_group_name")
+    group_id = "group-" + uuid4().hex
+    try:
+        with engine.begin() as conn:
+            conn.execute(principals.insert().values(id=group_id, kind="group"))
+            conn.execute(access_groups.insert().values(id=group_id, name=name))
+            audit_admin_change(conn, operator, "create_group", {"group_id": group_id})
+    except IntegrityError:
+        raise HTTPException(409, "group_already_exists") from None
+    return {"id": group_id, "name": name, "member_count": 0}
+
+
+@router.delete("/groups/{group_id}")
+def delete_group(group_id: str, operator: str = Depends(can_administer)):
+    with engine.begin() as conn:
+        lock_group(conn, group_id)
+        if conn.scalar(select(group_members.c.user_id).where(group_members.c.group_id == group_id).limit(1)):
+            raise HTTPException(409, "group_has_members")
+        conn.execute(delete(document_grants).where(document_grants.c.principal_id == group_id))
+        conn.execute(delete(grants).where(grants.c.principal_id == group_id))
+        conn.execute(delete(access_groups).where(access_groups.c.id == group_id))
+        conn.execute(delete(principals).where(principals.c.id == group_id))
+        audit_admin_change(conn, operator, "delete_group", {"group_id": group_id})
+    return {"id": group_id}
+
+
+@router.get("/users")
+def list_users(_operator: str = Depends(can_administer)):
+    with engine.connect() as conn:
+        return [dict(row) for row in conn.execute(select(
+            principals.c.id, func.coalesce(accounts.c.operator_role, "user").label("role"),
+            group_members.c.group_id, accounts.c.principal_id.is_not(None).label("has_login"),
+        ).outerjoin(accounts, accounts.c.principal_id == principals.c.id).outerjoin(
+            group_members, group_members.c.user_id == principals.c.id,
+        ).where(principals.c.kind == "user").order_by(principals.c.id)).mappings()]
+
+
+@router.post("/users", status_code=201)
+def create_user(body: UserCreate, operator: str = Depends(can_administer)):
+    password_hash = password_hash_for(body.username, body.password)
+    try:
+        with engine.begin() as conn:
+            lock_group(conn, body.group_id)
+            conn.execute(principals.insert().values(id=body.username, kind="user"))
+            conn.execute(accounts.insert().values(
+                principal_id=body.username, password_hash=password_hash,
+                operator_role=None if body.role == "user" else body.role,
+            ))
+            conn.execute(group_members.insert().values(user_id=body.username, group_id=body.group_id))
+            audit_admin_change(conn, operator, "create_user", {
+                "user_id": body.username, "group_id": body.group_id, "role": body.role,
+            })
+    except IntegrityError:
+        raise HTTPException(409, "user_already_exists") from None
+    return {"id": body.username, "role": body.role, "group_id": body.group_id, "has_login": True}
+
+
+@router.put("/users/{user_id}/group")
+def assign_group(user_id: str, body: GroupAssignment, operator: str = Depends(can_administer)):
+    with engine.begin() as conn:
+        lock_group(conn, body.group_id)
+        account = conn.scalar(select(principals.c.id).where(
+            principals.c.id == user_id, principals.c.kind == "user",
+        ))
+        if account is None:
+            raise HTTPException(404, "user_not_found")
+        conn.execute(insert(group_members).values(user_id=user_id, group_id=body.group_id).on_conflict_do_update(
+            index_elements=[group_members.c.user_id], set_={"group_id": body.group_id},
+        ))
+        audit_admin_change(conn, operator, "change_user_group", {"user_id": user_id, "group_id": body.group_id})
+    return {"id": user_id, "group_id": body.group_id}

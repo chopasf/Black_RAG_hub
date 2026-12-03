@@ -4,7 +4,15 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 type Source = { id: string; name: string; kind: string; status: string | null; attempts: number | null };
 type Upload = { job_id: string; document_id: string; name: string; status: string; attempts: number };
 type Grant = { principal_id: string; source_id: string };
-type Matrix = { subjects: { id: string; kind: string }[]; sources: string[]; grants: Grant[] };
+type Matrix = { subjects: { id: string; name: string; kind: string }[]; sources: string[]; grants: Grant[] };
+type AccessGroup = { id: string; name: string; member_count: number };
+type Account = { id: string; role: string; group_id: string | null; has_login: boolean };
+const roleLabels = {
+  user: "Пользователь",
+  platform_admin: "Администратор платформы",
+  knowledge_owner: "Владелец знаний",
+  security: "ИБ-специалист",
+};
 type DocumentPolicy = { id: string; title: string; restricted: boolean; principals: string[] };
 type Audit = {
   id: number;
@@ -31,6 +39,9 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const [sources, setSources] = useState<Source[]>();
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [matrix, setMatrix] = useState<Matrix>();
+  const [groups, setGroups] = useState<AccessGroup[]>();
+  const [accounts, setAccounts] = useState<Account[]>();
+  const [accountNotice, setAccountNotice] = useState("");
   const [documentSource, setDocumentSource] = useState("");
   const [documents, setDocuments] = useState<DocumentPolicy[]>([]);
   const [documentPolicy, setDocumentPolicy] = useState<DocumentPolicy>();
@@ -65,6 +76,10 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
         invalid_regex: "Некорректное регулярное выражение.",
         empty_match: "Выражение совпадает с пустой строкой.",
         mask_timeout: "Превышено время выполнения регулярного выражения.",
+        group_has_members: "Сначала переведите участников в другую группу.",
+        group_already_exists: "Группа с таким названием уже существует.",
+        user_already_exists: "Этот логин уже занят.",
+        group_not_found: "Группа больше не существует.",
         hmac_key_required: "Для HMAC задайте MASK_HMAC_KEY на сервере.",
       };
       throw new Error(messages[error?.detail] ?? `HTTP ${response.status}`);
@@ -87,15 +102,54 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   function open(event: FormEvent) {
     event.preventDefault();
     void operate(async () => {
-      const [nextSources, nextMatrix, nextEvents, nextRules, nextUploads] = await Promise.all([
-        load<Source[]>("sources"), load<Matrix>("grants"), load<Audit[]>("audit"), load<Rule[]>("rules"), load<Upload[]>("uploads"),
+      const [nextSources, nextMatrix, nextEvents, nextRules, nextUploads, nextGroups, nextAccounts] = await Promise.all([
+        load<Source[]>("sources"), load<Matrix>("grants"), load<Audit[]>("audit"), load<Rule[]>("rules"), load<Upload[]>("uploads"), load<AccessGroup[]>("groups"), load<Account[]>("users"),
       ]);
       setSources(nextSources);
       setMatrix(nextMatrix);
       setEvents(nextEvents);
       setRules(nextRules);
       setUploads(nextUploads ?? []);
+      setGroups(nextGroups);
+      setAccounts(nextAccounts);
       if (!nextSources && !nextMatrix) setError("Ключ не даёт доступа к администрированию.");
+    });
+  }
+
+  async function refreshAccounts() {
+    const [nextGroups, nextAccounts, nextMatrix] = await Promise.all([
+      load<AccessGroup[]>("groups"), load<Account[]>("users"), load<Matrix>("grants"),
+    ]);
+    setGroups(nextGroups);
+    setAccounts(nextAccounts);
+    setMatrix(nextMatrix);
+    setDocumentPolicy(undefined);
+  }
+
+  function createGroup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    void operate(async () => {
+      await load("groups", "POST", { name: values.get("group-name") });
+      form.reset();
+      await refreshAccounts();
+      setAccountNotice("Группа создана.");
+    });
+  }
+
+  function createAccount(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    void operate(async () => {
+      await load("users", "POST", {
+        username: values.get("new-user"), password: values.get("new-password"),
+        group_id: values.get("new-group"), role: values.get("new-role"),
+      });
+      form.reset();
+      await refreshAccounts();
+      setAccountNotice("Учётная запись создана.");
     });
   }
 
@@ -163,6 +217,9 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
           setSources(undefined);
           setUploads([]);
           setMatrix(undefined);
+          setGroups(undefined);
+          setAccounts(undefined);
+          setAccountNotice("");
           setDocumentSource("");
           setDocuments([]);
           setDocumentPolicy(undefined);
@@ -201,10 +258,74 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
           <tbody>{sources.filter((source) => source.id !== "uploads").map((source) => <tr key={source.id}><td title={source.id}>{source.name}</td><td>{source.kind}</td>
             <td>{source.status ?? "—"}</td><td>{source.attempts ?? 0}</td></tr>)}</tbody></table>
       </article>}
+      {groups && accounts && <>
+        <article>
+          <h2>Группы доступа</h2>
+          <form onSubmit={createGroup}>
+            <label htmlFor="group-name">Название группы</label>
+            <input id="group-name" name="group-name" maxLength={128} required disabled={busy} />
+            <button type="submit" disabled={busy}>Создать группу</button>
+          </form>
+          <div className="scroll"><table>
+            <thead><tr><th>Группа</th><th>Участники</th><th>Действие</th></tr></thead>
+            <tbody>{groups.map((group) => <tr key={group.id}>
+              <td>{group.name}</td><td>{group.member_count}</td>
+              <td><button type="button" disabled={busy || group.member_count > 0}
+                title={group.member_count ? "Сначала переведите участников в другую группу" : undefined}
+                onClick={() => void operate(async () => {
+                  await load(`groups/${group.id}`, "DELETE");
+                  await refreshAccounts();
+                  setAccountNotice("Группа удалена.");
+                })}>Удалить</button></td>
+            </tr>)}</tbody>
+          </table></div>
+        </article>
+        <article>
+          <h2>Пользователи</h2>
+          <form onSubmit={createAccount}>
+            <label htmlFor="new-user">Логин</label>
+            <input id="new-user" name="new-user" pattern={"[a-zA-Z0-9_.\\-]{1,128}"} maxLength={128}
+              autoComplete="off" disabled={busy} required />
+            <label htmlFor="new-password">Пароль · от 12 символов</label>
+            <input id="new-password" name="new-password" type="password" autoComplete="new-password"
+              minLength={12} maxLength={256} disabled={busy} required />
+            <label htmlFor="new-group">Группа</label>
+            <select id="new-group" name="new-group" defaultValue="" required disabled={busy}>
+              <option value="">Выберите группу</option>
+              {groups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}
+            </select>
+            <label htmlFor="new-role">Роль</label>
+            <select id="new-role" name="new-role" defaultValue="user" disabled={busy}>
+              {Object.entries(roleLabels).map(([role, label]) => <option value={role} key={role}>{label}</option>)}
+            </select>
+            <button type="submit" disabled={busy || groups.length === 0}>Создать пользователя</button>
+          </form>
+          {accountNotice && <p role="status">{accountNotice}</p>}
+          <div className="scroll"><table>
+            <thead><tr><th>Логин</th><th>Роль</th><th>Группа</th></tr></thead>
+            <tbody>{accounts.map((account) => <tr key={account.id}>
+              <td>{account.id}{!account.has_login && " · без пароля"}</td>
+              <td>{roleLabels[account.role as keyof typeof roleLabels] ?? account.role}</td>
+              <td><select value={account.group_id ?? ""} disabled={busy} aria-label={`Группа пользователя ${account.id}`}
+                onChange={(event) => {
+                  const group_id = event.target.value;
+                  void operate(async () => {
+                    await load(`users/${encodeURIComponent(account.id)}/group`, "PUT", { group_id });
+                    await refreshAccounts();
+                    setAccountNotice("Группа пользователя изменена.");
+                  });
+                }}>
+                <option value="" disabled>Без группы</option>
+                {groups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}
+              </select></td>
+            </tr>)}</tbody>
+          </table></div>
+        </article>
+      </>}
       {matrix && <article><h2>Доступ к источникам</h2>
-        <div className="scroll"><table><thead><tr><th>Принципал</th>
+        <div className="scroll"><table><thead><tr><th>Группа или агент</th>
           {matrix.sources.map((source) => <th key={source} title={source}>{sources?.find((item) => item.id === source)?.name ?? (source === "uploads" ? "Загруженные файлы" : source)}</th>)}</tr></thead>
-          <tbody>{matrix.subjects.map((subject) => <tr key={subject.id}><td>{subject.id} · {subject.kind}</td>
+          <tbody>{matrix.subjects.map((subject) => <tr key={subject.id}><td>{subject.name} · {subject.kind === "group" ? "группа" : "агент"}</td>
             {matrix.sources.map((source) => <td key={source}><input type="checkbox" disabled={busy}
               aria-label={`Доступ ${subject.id} к ${source}`}
               checked={matrix.grants.some((grant) => grant.principal_id === subject.id && grant.source_id === source)}
@@ -258,7 +379,7 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
             onChange={(event) => setDocumentPolicy({ ...documentPolicy, restricted: event.target.checked })} />
             {" "}Ограничить доступ к документу</label>
           {documentPolicy.restricted && <fieldset disabled={busy}>
-            <legend>Разрешённые агенты и пользователи</legend>
+            <legend>Разрешённые агенты и группы</legend>
             <p>Для чтения нужны права и на источник, и на этот документ.</p>
             {matrix.subjects.map((subject) => <label key={subject.id}>
               <input type="checkbox" checked={documentPolicy.principals.includes(subject.id)}
@@ -268,7 +389,7 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
                     : documentPolicy.principals.filter((id) => id !== subject.id);
                   setDocumentPolicy({ ...documentPolicy, principals });
                 }} />
-              {" "}{subject.id} · {subject.kind}
+              {" "}{subject.name} · {subject.kind === "group" ? "группа" : "агент"}
             </label>)}
           </fieldset>}
           <button type="submit" disabled={busy}>Сохранить доступ</button>

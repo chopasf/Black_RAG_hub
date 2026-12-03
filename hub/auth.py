@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, select
 from sqlalchemy.dialects.postgresql import insert
 
-from hub.db import accounts, engine, login_limits, principals, sessions
+from hub.db import access_groups, accounts, engine, group_members, login_limits, principals, sessions
 
 router = APIRouter(prefix="/v1/auth", tags=["Authentication"])
 COOKIE = "rag_session"
@@ -64,8 +64,10 @@ def lookup_token(conn, token, kind):
 
 def session_by_hash(conn, token_hash):
     return conn.execute(select(
-        sessions.c.principal_id, sessions.c.expires_at, accounts.c.operator_role,
-    ).join(accounts, accounts.c.principal_id == sessions.c.principal_id).where(
+        sessions.c.principal_id, sessions.c.expires_at, accounts.c.operator_role, access_groups.c.name.label("group_name"),
+    ).join(accounts, accounts.c.principal_id == sessions.c.principal_id).outerjoin(
+        group_members, group_members.c.user_id == accounts.c.principal_id,
+    ).outerjoin(access_groups, access_groups.c.id == group_members.c.group_id).where(
         sessions.c.token_hash == token_hash, sessions.c.expires_at > int(time.time()),
     )).mappings().one_or_none()
 
@@ -142,6 +144,7 @@ def identity_response(row, token):
         "demo": demo_enabled(),
         "user": row["principal_id"] if row else None,
         "operator_role": row["operator_role"] if row else None,
+        "group_name": row["group_name"] if row else None,
         "csrf_token": csrf_token(token) if row else None,
     }
 
@@ -167,7 +170,11 @@ def login(body: Credentials, request: Request, response: Response):
     if throttled:
         raise HTTPException(429, "login_rate_limited", headers={"Retry-After": str(300 - now % 300)})
     with engine.connect() as conn:
-        row = conn.execute(select(accounts).where(accounts.c.principal_id == username)).mappings().one_or_none()
+        row = conn.execute(select(accounts, access_groups.c.name.label("group_name")).outerjoin(
+            group_members, group_members.c.user_id == accounts.c.principal_id,
+        ).outerjoin(access_groups, access_groups.c.id == group_members.c.group_id).where(
+            accounts.c.principal_id == username,
+        )).mappings().one_or_none()
     try:
         password_ok = hasher.verify(row["password_hash"] if row else DUMMY_HASH, body.password)
     except VerificationError:
@@ -224,12 +231,16 @@ def delegate(body: DelegationRequest, request: Request, response: Response):
     return {"access_token": token, "token_type": "Bearer", "expires_in": expires - now}
 
 
-def set_password(username, password, role=None):
+def password_hash_for(username, password):
     if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", username):
         raise ValueError("Invalid account ID.")
     if not 12 <= len(password) <= 256:
         raise ValueError("Password must contain 12–256 characters.")
-    password_hash = hasher.hash(password)
+    return hasher.hash(password)
+
+
+def set_password(username, password, role=None):
+    password_hash = password_hash_for(username, password)
     with engine.begin() as conn:
         conn.execute(insert(principals).values(id=username, kind="user").on_conflict_do_nothing())
         kind = conn.scalar(select(principals.c.kind).where(principals.c.id == username))

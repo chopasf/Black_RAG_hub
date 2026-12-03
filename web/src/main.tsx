@@ -14,6 +14,7 @@ type Session = {
   demo: boolean;
   user: string | null;
   operator_role: string | null;
+  group_name: string | null;
   csrf_token: string | null;
 };
 
@@ -178,7 +179,7 @@ function App() {
       });
       if (!response.ok) throw new Error("Не удалось завершить сеанс.");
       clearChat();
-      setSession({ demo: session.demo, user: null, operator_role: null, csrf_token: null });
+      setSession({ demo: session.demo, user: null, operator_role: null, group_name: null, csrf_token: null });
     } catch (failure) {
       setAuthError(failure instanceof Error ? failure.message : "Ошибка выхода.");
     } finally {
@@ -238,7 +239,8 @@ function App() {
         <Admin csrfToken={session?.csrf_token ?? null} />
       </Suspense> : <div className="layout">
         <aside>
-          {session?.user ? <p>Пользователь: <strong>{session.user}</strong></p> : <>
+          {session?.user ? <div><p>Пользователь: <strong>{session.user}</strong></p>
+            <p>Группа: <strong>{session.group_name ?? "Без группы"}</strong></p></div> : <>
             <label htmlFor="identity">Демо-аккаунт</label>
             <select id="identity" value={user} onChange={(event) => switchUser(event.target.value as User)}>
               <option value="alice">Алиса</option><option value="bob">Боб</option>

@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from hub import admin, api, worker
 from hub.connectors import github_documents
-from hub.db import audit, grants, metadata
+from hub.db import audit, default_group_id, grants, metadata
 from hub.generation import Completion
 from hub.index import COLLECTION, SearchIndex
 from hub import masking
@@ -289,7 +289,7 @@ def test_operator_masking_and_grant_management(scenario, monkeypatch):
     assert result.json()["text"] == "[EMAIL]"
     assert sample not in repr(client.get("/v1/admin/audit", headers=headers).json())
     assert client.request("PUT", "/v1/admin/grants", headers=headers, json={
-        "subject": "alice", "source": "internal", "allowed": False,
+        "subject": default_group_id("alice"), "source": "internal", "allowed": False,
     }).status_code == 200
     worker.seed()
     assert client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-208"}).json()["status"] == "insufficient_evidence"
@@ -375,13 +375,13 @@ def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
     assert "synthetic.upload@example.invalid" not in repr(store.indexed)
     query = {"query": "UPL-764"}
     assert client.post("/v1/answer", headers=auth("alice"), json=query).json()["status"] == "insufficient_evidence"
-    for subject in ("agent", "alice"):
+    for subject in ("agent", default_group_id("alice")):
         assert client.request("PUT", "/v1/admin/grants", headers=headers, json={
             "subject": subject, "source": source, "allowed": True,
         }).status_code == 200
     assert client.post("/v1/answer", headers=auth("alice"), json=query).json()["status"] == "insufficient_evidence"
     assert client.request("PUT", f"/v1/admin/documents/{document_id}/access", headers=headers, json={
-        "restricted": True, "principals": ["agent", "alice"],
+        "restricted": True, "principals": ["agent", default_group_id("alice")],
     }).status_code == 200
     second = client.post("/v1/admin/uploads", headers={**headers, "X-Upload-Filename": "second.txt"},
                          content=b"UPL-765 other guide.").json()
@@ -546,7 +546,7 @@ def test_document_acl_restricts_one_document_without_reindexing(scenario, monkey
     def restrict(*principals):
         return client.request("PUT", path, headers=operator, json={"restricted": True, "principals": principals})
 
-    assert restrict("agent", "alice").status_code == 200
+    assert restrict("agent", default_group_id("alice")).status_code == 200
     assert get_hits("OPS-104")[0]["version_id"] == target["version_id"]
     assert get_hits("OPS-104", "bob") == []
     answer = client.post("/v1/answer", headers=auth("bob"), json={"query": "OPS-104"}).json()
@@ -555,14 +555,14 @@ def test_document_acl_restricts_one_document_without_reindexing(scenario, monkey
     assert client.get(target["url"], headers=auth("bob")).status_code == 404
     assert get_hits("OPS-998", "bob")[0]["version_id"] == sibling["version_id"]
 
-    for one_side in ("agent", "alice"):
+    for one_side in ("agent", default_group_id("alice")):
         assert restrict(one_side).status_code == 200
         assert get_hits("OPS-104") == []
         assert client.get(target["url"], headers=auth("alice")).status_code == 404
 
-    assert restrict("agent", "alice").status_code == 200
+    assert restrict("agent", default_group_id("alice")).status_code == 200
     assert client.request("PUT", "/v1/admin/grants", headers=operator, json={
-        "subject": "alice", "source": "operations", "allowed": False,
+        "subject": default_group_id("alice"), "source": "operations", "allowed": False,
     }).status_code == 200
     assert get_hits("OPS-104") == []
     assert client.get(target["url"], headers=auth("alice")).status_code == 404
@@ -575,12 +575,18 @@ def test_upload_group_migration_preserves_effective_permissions():
     from alembic.operations import Operations
     from sqlalchemy import select
 
-    from hub.db import document_grants, documents, file_uploads, jobs, principals, sources, visible_documents
+    from hub.db import (
+        access_groups, document_grants, documents, file_uploads, group_members, jobs, principals, sources,
+        visible_documents,
+    )
 
     migration = import_module("migrations.versions.0005_group_uploads")
+    group_migration = import_module("migrations.versions.0007_access_groups")
     db = create_engine("sqlite://")
     with db.begin() as conn:
         metadata.create_all(conn)
+        group_members.drop(conn)
+        access_groups.drop(conn)
         file_uploads.drop(conn)
         for principal in ("agent", "alice", "bob"):
             conn.execute(principals.insert().values(id=principal, kind="agent" if principal == "agent" else "user"))
@@ -605,6 +611,7 @@ def test_upload_group_migration_preserves_effective_permissions():
         ])
         with Operations.context(MigrationContext.configure(conn)):
             migration.upgrade()
+            group_migration.upgrade()
         assert list(conn.scalars(select(sources.c.id))) == ["uploads"]
         assert {row["id"] for row in visible_documents(conn, ("agent", "bob"))} == {"doc-1"}
         assert {row["id"] for row in visible_documents(conn, ("agent", "alice"))} == {"doc-2"}
@@ -680,3 +687,45 @@ def test_external_delegation_is_agent_bound_and_revoked_with_session(scenario, m
     assert client.get("/v1/sources", headers={**external, "X-Agent-Key": "external-b"}).status_code == 401
     assert client.post("/v1/auth/logout", headers=browser).status_code == 204
     assert client.get("/v1/sources", headers=external).status_code == 401
+
+
+def test_group_admin_creates_users_and_live_access_follows_membership(scenario, monkeypatch):
+    from hub import auth as auth_module
+
+    client, _, _ = scenario
+    monkeypatch.setenv("RAG_DEMO_AUTH", "0")
+    monkeypatch.setenv("RERANKER", "rrf")
+    auth_module.set_password("operator", "synthetic-operator-password", "platform_admin")
+    auth_module.set_password("security-reader", "synthetic-security-password", "security")
+
+    def login(user, password):
+        response = client.post("/v1/auth/login", json={"username": user, "password": password})
+        assert response.status_code == 200
+        return {"Cookie": response.headers["set-cookie"].split(";", 1)[0],
+                "X-CSRF-Token": response.json()["csrf_token"]}
+
+    operator = login("operator", "synthetic-operator-password")
+    security = login("security-reader", "synthetic-security-password")
+    assert client.post("/v1/admin/groups", headers=security, json={"name": "Forbidden"}).status_code == 403
+    broad_group = client.post("/v1/admin/groups", headers=operator, json={"name": "Operations"}).json()["id"]
+    empty_group = client.post("/v1/admin/groups", headers=operator, json={"name": "No access"}).json()["id"]
+    password = "synthetic-new-reader-password"
+    body = {"username": "new-reader", "password": password, "group_id": broad_group, "role": "user"}
+    created = client.post("/v1/admin/users", headers=operator, json=body)
+    assert created.status_code == 201 and password not in created.text
+    reader = login("new-reader", password)
+    matrix = client.get("/v1/admin/grants", headers=operator).json()
+    assert {item["kind"] for item in matrix["subjects"]} == {"group", "agent"}
+    assert client.request("PUT", "/v1/admin/grants", headers=operator, json={
+        "subject": broad_group, "source": "internal", "allowed": True,
+    }).status_code == 200
+    reply = client.post("/v1/answer", headers=reader, json={"query": "OPS-208"}).json()
+    assert reply["status"] == "ok"
+    url = reply["citations"][0]["url"]
+    assert client.get(url, headers=reader).status_code == 200
+    assert client.request("DELETE", f"/v1/admin/groups/{broad_group}", headers=operator).status_code == 409
+    assert client.request("PUT", "/v1/admin/users/new-reader/group", headers=operator, json={
+        "group_id": empty_group,
+    }).status_code == 200
+    assert client.get(url, headers=reader).status_code == 404
+    assert client.request("DELETE", f"/v1/admin/groups/{broad_group}", headers=operator).status_code == 200

@@ -15,7 +15,8 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from hub.db import (
-    UPLOAD_SOURCE_ID, UPLOAD_SOURCE_NAME, audit, chunks, documents, engine, file_uploads, grants, jobs,
+    UPLOAD_SOURCE_ID, UPLOAD_SOURCE_NAME, access_groups, audit, chunks, default_group_id, documents, engine,
+    file_uploads, grants, group_members, jobs,
     principals, retired_index_versions, sources, upload_document_id, uploads, versions,
 )
 from hub.index import index
@@ -60,6 +61,11 @@ def seed():
                 conn.execute(update(principals).where(principals.c.id == role).values(token_hash=None))
         if not first_start:
             return
+        for user, label in (("alice", "Алиса"), ("bob", "Боб")):
+            group_id = default_group_id(user)
+            conn.execute(principals.insert().values(id=group_id, kind="group"))
+            conn.execute(access_groups.insert().values(id=group_id, name=label))
+            conn.execute(group_members.insert().values(user_id=user, group_id=group_id))
         for principal, source in (
             ("agent", "operations"), ("agent", "internal"),
             ("alice", "operations"), ("alice", "internal"), ("bob", "operations"),
@@ -67,7 +73,8 @@ def seed():
             ("agent", "google"), ("alice", "google"),
             ("agent", "attachment"), ("alice", "attachment"),
         ):
-            conn.execute(insert(grants).values(principal_id=principal, source_id=source).on_conflict_do_nothing())
+            principal_id = principal if principal == "agent" else default_group_id(principal)
+            conn.execute(insert(grants).values(principal_id=principal_id, source_id=source).on_conflict_do_nothing())
 
 
 def publish(conn, source, item, rules_version):

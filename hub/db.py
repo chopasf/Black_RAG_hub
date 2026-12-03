@@ -16,6 +16,10 @@ def upload_document_id(job_id):
     return str(uuid5(NAMESPACE_URL, f"document/{job_id}/{job_id}"))
 
 
+
+def default_group_id(user):
+    return "group-" + uuid5(NAMESPACE_URL, f"rag-hub-access-group/{user}").hex
+
 metadata = MetaData()
 sources = Table(
     "sources", metadata, Column("id", String, primary_key=True),
@@ -44,6 +48,16 @@ chunks = Table(
 principals = Table(
     "principals", metadata, Column("id", String, primary_key=True),
     Column("kind", String, nullable=False), Column("token_hash", String, unique=True),
+)
+access_groups = Table(
+    "access_groups", metadata,
+    Column("id", ForeignKey("principals.id"), primary_key=True),
+    Column("name", String(128), nullable=False, unique=True),
+)
+group_members = Table(
+    "group_members", metadata,
+    Column("user_id", ForeignKey("principals.id", ondelete="CASCADE"), primary_key=True),
+    Column("group_id", ForeignKey("access_groups.id"), nullable=False, index=True),
 )
 accounts = Table(
     "auth_accounts", metadata,
@@ -115,12 +129,14 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True, hide_parameters=True)
 
 
 def visible_documents(conn, identities):
-    if not identities:
+    if len(identities) != 2 or not all(identities):
         return []
+    agent, user = identities
+    group = select(group_members.c.group_id).where(group_members.c.user_id == user).scalar_subquery()
     statement = select(documents).where(
         documents.c.published_version.is_not(None), documents.c.withdrawn.is_(False),
     )
-    for identity in identities:
+    for identity in (agent, group):
         statement = statement.where(
             documents.c.source_id.in_(
                 select(grants.c.source_id).where(grants.c.principal_id == identity)
