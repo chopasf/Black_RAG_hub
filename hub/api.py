@@ -5,6 +5,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -12,12 +13,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from hub.admin import router as admin_router
 from hub.auth import reading_identities, router as auth_router
-from hub.db import audit, chunks, engine, sources, versions, visible_documents
+from hub.db import accounts, answer_feedback, audit, chunks, documents, engine, sources, versions, visible_documents
 from hub.generation import ProviderFailure, generate
 from hub.index import index
 from hub.masking import mask, read_config, rules_from, use_rules
@@ -97,10 +99,16 @@ def audited(operation, request, key, bearer):
     start = time.monotonic()
     status = "allow"
     agent = user = None
-    details = {"masking": []}
+    details = {"masking": [], "client": "agent_api" if key or bearer else "web"}
     try:
         with engine.connect() as conn:
             agent, user = reading_identities(conn, request, key, bearer)
+            if agent:
+                details["client_id"] = agent if details["client"] == "agent_api" else "built_in_chat"
+            if user:
+                details["role"] = conn.scalar(select(accounts.c.operator_role).where(
+                    accounts.c.principal_id == user,
+                )) or "user"
         if not agent or not user:
             raise HTTPException(401, "invalid_credentials")
         with engine.connect() as conn:
@@ -119,6 +127,13 @@ def audited(operation, request, key, bearer):
         raise HTTPException(503, {"status": status, "request_id": request_id}) from None
     finally:
         try:
+            if "policy" not in details:
+                denied = status in {"invalid_credentials", "login_required", "invalid_csrf_token"}
+                details["policy"] = {
+                    "decision": "deny" if denied else ("allow" if agent and user else "undetermined"),
+                    "reason": status if denied else "authenticated_request",
+                    "rule": "agent_and_user_credentials",
+                }
             with engine.begin() as conn:
                 conn.execute(audit.insert().values(
                     request_id=request_id, agent=agent, user_id=user, operation=operation,
@@ -162,6 +177,12 @@ def retrieve(body, identities, details):
     details["query"] = query
     allowed = current(identities)
     candidates = dict(index().candidates(query, allowed)) if query and allowed else {}
+    details["policy"] = {
+        "decision": "allow" if allowed else "deny",
+        "reason": "visible_documents" if allowed else "no_visible_documents",
+        "rule": "agent_and_group_source_and_document_acl",
+        "allowed_versions": len(allowed),
+    }
     allowed = current(identities)
     rows = safe_rows(allowed, candidates, events)
     source_urls = {}
@@ -185,6 +206,12 @@ def retrieve(body, identities, details):
         ranked = index().rank(query, rows) if rows else []
         minimum_score = float(os.getenv("MIN_RERANK_SCORE", "0"))
     ranked = [(score, row) for score, row in ranked if math.isfinite(score) and score >= minimum_score]
+    details["retrieval"] = {
+        "strategy": "bm25+dense+rrf", "rerank": "bge" if score_type == "cross_encoder" else None,
+        "candidates": len(candidates), "after_acl_and_task_filter": len(rows),
+        "after_threshold": len(ranked), "score_type": score_type,
+    }
+    details["rrf_scores"] = {row["id"]: candidates[row["id"]] for _, row in ranked[:body.limit]}
     hits = []
     for score, row in ranked[:body.limit]:
         doc = allowed[row["version_id"]]
@@ -200,8 +227,11 @@ def retrieve(body, identities, details):
 
 
 def record_hits(details, hits):
+    rrf_scores = details.pop("rrf_scores", {})
     details["hits"] = [
-        {"source_id": hit.source_id, "version_id": hit.version_id, "chunk_id": hit.chunk_id, "score": hit.score}
+        {"source_id": hit.source_id, "document_id": hit.document_id, "version_id": hit.version_id,
+         "chunk_id": hit.chunk_id, "score": hit.score, "score_type": hit.score_type,
+         "rrf_score": rrf_scores.get(hit.chunk_id)}
         for hit in hits
     ]
 
@@ -223,6 +253,7 @@ def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer:
         record_hits(details, hits)
         if hits:
             require_current_mask_rules(details)
+            started = time.monotonic()
             try:
                 completion, usage = generate(query, hits)
             except ProviderFailure as error:
@@ -232,6 +263,8 @@ def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer:
                 raise HTTPException(502, "provider_error") from None
             except Exception:
                 raise HTTPException(502, "provider_error") from None
+            finally:
+                details["generation_ms"] = round((time.monotonic() - started) * 1000, 2)
             require_current_mask_rules(details)
             details.update(usage)
             by_id = {hit.chunk_id: hit for hit in hits}
@@ -273,9 +306,19 @@ def document(
     key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token),
 ):
     with audited("document", request, key, bearer) as (_, identities, details):
+        details["document_id"] = str(document_id)
         allowed = current(identities)
         version = next((v for v, doc in allowed.items() if doc["id"] == str(document_id)), None)
-        if version is None or (version_id is not None and version != str(version_id)):
+        if version is None:
+            with engine.connect() as conn:
+                published = conn.scalar(select(documents.c.published_version).where(documents.c.id == str(document_id)))
+            details["policy"] = {
+                "decision": "deny" if published else "allow",
+                "reason": "document_forbidden" if published else "document_not_published",
+                "rule": "agent_and_group_source_and_document_acl",
+            }
+            raise HTTPException(404, "document_unavailable")
+        if version_id is not None and version != str(version_id):
             raise HTTPException(404, "document_unavailable")
         with engine.connect() as conn:
             title = conn.execute(select(versions.c.title).where(versions.c.id == version)).scalar_one()
@@ -294,8 +337,43 @@ def document(
             ],
         )
         if version not in current(identities):
+            details["policy"] = {"decision": "deny", "reason": "access_changed",
+                                 "rule": "agent_and_group_source_and_document_acl"}
             raise HTTPException(404, "document_unavailable")
         require_current_mask_rules(details)
+        details["policy"] = {"decision": "allow", "reason": "document_visible",
+                             "rule": "agent_and_group_source_and_document_acl"}
+        details["source_id"] = allowed[version]["source_id"]
         details["version_id"] = version
         details["chunk_ids"] = [row["id"] for row in rows]
         return result
+
+
+class FeedbackInput(BaseModel):
+    helpful: bool
+    comment: str = Field(default="", max_length=1000)
+
+
+@app.put("/v1/answers/{answer_id}/feedback")
+def rate_answer(
+    answer_id: UUID, body: FeedbackInput, request: Request,
+    key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token),
+):
+    with audited("feedback", request, key, bearer) as (_, identities, details):
+        comment = mask(body.comment.strip(), details["masking"], "feedback")
+        require_current_mask_rules(details)
+        with engine.begin() as conn:
+            event_id = conn.scalar(select(audit.c.id).where(
+                audit.c.request_id == str(answer_id), audit.c.operation == "answer",
+                audit.c.user_id == identities[1], audit.c.agent == identities[0],
+                audit.c.status.in_(("allow", "insufficient_evidence")),
+            ))
+            if event_id is None:
+                raise HTTPException(404, "answer_unavailable")
+            statement = insert(answer_feedback).values(audit_id=event_id, helpful=body.helpful, comment=comment)
+            conn.execute(statement.on_conflict_do_update(
+                index_elements=[answer_feedback.c.audit_id],
+                set_={"helpful": body.helpful, "comment": comment, "updated_at": func.now()},
+            ))
+        details.update({"answer_id": str(answer_id), "helpful": body.helpful})
+        return {"helpful": body.helpful}

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 
 const Admin = lazy(() => import("./Admin"));
+const Monitoring = lazy(() => import("./Monitoring"));
 
 type User = "alice" | "bob";
 type Source = { id: string; name: string; kind: string };
@@ -78,8 +79,57 @@ function Delegation({ csrfToken }: { csrfToken: string }) {
   </details>;
 }
 
+function FeedbackForm({ send }: { send: (helpful: boolean, comment: string) => Promise<unknown> }) {
+  const [rating, setRating] = useState<boolean>();
+  const [comment, setComment] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (rating === undefined) return;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      await send(rating, comment.trim());
+      setNotice("Оценка сохранена.");
+    } catch {
+      setError("Не удалось сохранить оценку.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="feedback-form" onSubmit={(event) => void submit(event)}>
+    <fieldset disabled={saving}><legend>Был ли полезен ответ?</legend>
+      <div className="feedback-choices">
+        <button className="secondary-button" type="button" aria-pressed={rating === true} onClick={() => setRating(true)}>Полезно</button>
+        <button className="secondary-button" type="button" aria-pressed={rating === false} onClick={() => setRating(false)}>Не полезно</button>
+      </div>
+      {rating !== undefined && <>
+        <label htmlFor="feedback-comment">Комментарий · необязательно</label>
+        <textarea id="feedback-comment" value={comment} maxLength={1000} onChange={(event) => setComment(event.target.value)} />
+        <button type="submit">Сохранить оценку</button>
+      </>}
+      {notice && <small role="status">{notice}</small>}
+      {error && <small role="alert">{error}</small>}
+    </fieldset>
+  </form>;
+}
+
+function initialTheme() {
+  try {
+    return localStorage.getItem("rag-theme") === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
 function App() {
-  const [showAdmin, setShowAdmin] = useState(false);
+  const [view, setView] = useState<"chat" | "admin" | "monitoring">("chat");
+  const [theme, setTheme] = useState(initialTheme);
   const [session, setSession] = useState<Session>();
   const [loginScreen, setLoginScreen] = useState(false);
   const [authError, setAuthError] = useState("");
@@ -97,6 +147,16 @@ function App() {
   const demoUser = session?.demo && !session.user && !loginScreen ? user : null;
   const signedIn = Boolean(session?.user || demoUser);
   const canAdmin = Boolean(session?.operator_role || demoUser);
+  const canMonitor = Boolean(demoUser || session?.operator_role === "platform_admin" || session?.operator_role === "security");
+
+  useEffect(() => {
+    window.document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("rag-theme", theme);
+    } catch {
+      // The selected theme still applies for this page.
+    }
+  }, [theme]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -139,7 +199,7 @@ function App() {
     setDocument(undefined);
     setError("");
     setBusy(false);
-    setShowAdmin(false);
+    setView("chat");
   }
 
   async function login(event: FormEvent<HTMLFormElement>) {
@@ -214,7 +274,13 @@ function App() {
     <main>
       <header><h1>RAG Hub</h1><nav>
         <a href="/docs">OpenAPI ↗</a>
-        {canAdmin && <button onClick={() => setShowAdmin(!showAdmin)}>{showAdmin ? "Чат" : "Администрирование"}</button>}
+        {signedIn && view !== "chat" && <button onClick={() => setView("chat")}>Чат</button>}
+        {canAdmin && <button aria-pressed={view === "admin"} onClick={() => setView("admin")}>Администрирование</button>}
+        {canMonitor && <button aria-pressed={view === "monitoring"} onClick={() => setView("monitoring")}>Мониторинг</button>}
+        <button type="button" className="theme-toggle" aria-pressed={theme === "dark"}
+          aria-label={theme === "light" ? "Включить тёмную тему" : "Включить светлую тему"}
+          title={theme === "light" ? "Тёмная тема" : "Светлая тема"}
+          onClick={() => setTheme(theme === "light" ? "dark" : "light")}><span aria-hidden="true">{theme === "light" ? "☾" : "☀"}</span></button>
         {session?.user && <button type="button" disabled={authBusy} onClick={() => void logout()}>Выйти</button>}
         {demoUser && <button type="button" onClick={() => { clearChat(); setLoginScreen(true); }}>Войти</button>}
       </nav></header>
@@ -235,7 +301,9 @@ function App() {
           }}>Вернуться в деморежим</button>}
         </form>
       </section>}
-      {signedIn && (showAdmin && canAdmin ? <Suspense fallback={<p role="status">Загрузка…</p>}>
+      {signedIn && (view === "monitoring" && canMonitor ? <Suspense fallback={<p role="status">Загрузка…</p>}>
+        <Monitoring browserSession={Boolean(session?.user)} />
+      </Suspense> : view === "admin" && canAdmin ? <Suspense fallback={<p role="status">Загрузка…</p>}>
         <Admin csrfToken={session?.csrf_token ?? null} />
       </Suspense> : <div className="layout">
         <aside>
@@ -272,6 +340,10 @@ function App() {
                   <button disabled={busy} onClick={() => void run(citation.url, setDocument)}>Открыть фрагмент · {citation.locator}</button>
                 </div>
               ))}
+              <FeedbackForm key={answer.request_id} send={(helpful, comment) =>
+                request(`/v1/answers/${answer.request_id}/feedback`, demoUser, session?.csrf_token ?? null, {
+                  method: "PUT", body: JSON.stringify({ helpful, comment }),
+                })} />
             </article>
           )}
           {document && <article><h2>{document.title}</h2>

@@ -729,3 +729,48 @@ def test_group_admin_creates_users_and_live_access_follows_membership(scenario, 
     }).status_code == 200
     assert client.get(url, headers=reader).status_code == 404
     assert client.request("DELETE", f"/v1/admin/groups/{broad_group}", headers=operator).status_code == 200
+
+
+def test_monitoring_aggregates_authorized_audit_and_owned_feedback(scenario, monkeypatch):
+    client, _, _ = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    monkeypatch.setenv("RERANKER", "rrf")
+    worker.seed()
+    operator = {"X-Operator-Key": "synthetic-operator-test-key"}
+    alice, bob = auth("alice"), auth("bob")
+    payload = {"query": "OPS-208 Orion mail@example.invalid"}
+    answer = client.post("/v1/answer", headers=alice, json=payload).json()
+    assert answer["status"] == "ok" and answer["citations"]
+    assert client.get(answer["citations"][0]["url"], headers=bob).status_code == 404
+    assert client.post("/v1/answer", headers=bob, json=payload).json()["status"] == "insufficient_evidence"
+    feedback_path = f"/v1/answers/{answer['request_id']}/feedback"
+    feedback = {"helpful": False, "comment": "Review: feedback@example.invalid"}
+    assert client.request("PUT", feedback_path, headers=bob, json=feedback).status_code == 404
+    assert client.request("PUT", feedback_path, headers=alice, json=feedback).status_code == 200
+    assert client.request("PUT", feedback_path, headers=alice, json={**feedback, "helpful": True}).status_code == 200
+
+    assert client.post("/v1/answer", json=payload).status_code == 401
+    base = "/v1/admin/monitoring"
+    assert client.get(f"{base}/dashboard", headers=alice).status_code == 401
+    result = client.get(f"{base}/dashboard", headers=operator)
+    assert result.status_code == 200
+    overview = result.json()
+    assert overview["volume"]["requests"] == 4
+    assert overview["volume"]["agents"] == 1 and overview["volume"]["users"] == 2
+    assert overview["security"]["blocked_documents"] == 1
+    assert overview["security"]["denied"] == 2
+    assert overview["quality"]["citation_rate"] == 50
+    assert overview["quality"]["unanswered_rate"] == 50
+    assert overview["quality"]["helpful_rate"] == 100
+    assert overview["quality"]["feedback"] == 1
+    assert overview["top"]["documents"][0]["id"] == answer["citations"][0]["document_id"]
+
+    events = client.get(f"{base}/events?operation=answer&user=alice&limit=1", headers=operator).json()
+    assert events["total"] == 1
+    item = events["items"][0]
+    assert item["details"]["retrieval"]["strategy"] == "bm25+dense+rrf"
+    assert item["details"]["policy"]["decision"] == "allow"
+    assert item["details"]["hits"][0]["score_type"] == "rrf"
+    assert item["feedback"] == {"helpful": True, "comment": "Review: [EMAIL]"}
+    assert "mail@example.invalid" not in repr(item)
+    assert client.get(f"{base}/events?start=2025-01-01&end=2025-01-02", headers=operator).json()["total"] == 0

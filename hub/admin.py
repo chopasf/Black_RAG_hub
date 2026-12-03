@@ -1,6 +1,7 @@
 """Administrative operations use separate principals from document readers."""
 
 import regex
+from datetime import date
 from pathlib import PurePath
 from typing import Literal
 from urllib.parse import unquote
@@ -21,6 +22,7 @@ from hub.db import (
     principals, sources, upload_document_id, uploads, versions,
 )
 from hub.imports import FILE_EXTENSIONS
+from hub.monitoring import audit_entries, dashboard, period
 from hub.masking import MaskRule, index_version, mask, read_config, rules_from, use_rules, validate_rule
 
 router = APIRouter(prefix="/v1/admin", tags=["Administration"])
@@ -150,8 +152,38 @@ async def upload_file(request: Request, operator: str = Depends(can_manage)):
 @router.get("/audit")
 def audit_log(limit: int = Query(50, ge=1, le=500), _operator: str = Depends(can_review)):
     with engine.connect() as conn:
+        _, overrides = read_config(conn)
         rows = conn.execute(select(audit).order_by(audit.c.id.desc()).limit(limit)).mappings().all()
-    return [dict(row) for row in rows]
+    with use_rules(rules_from(overrides), "delivery"):
+        events = []
+        for row in rows:
+            details = dict(row["details"] or {})
+            if details.get("query"):
+                details["query"] = mask(details["query"])
+            events.append(dict(row, details=details))
+    return events
+
+
+@router.get("/monitoring/dashboard")
+def monitoring_dashboard(
+    start: date | None = None, end: date | None = None, _operator: str = Depends(can_review),
+):
+    start, end = period(start, end)
+    with engine.connect() as conn:
+        return dashboard(conn, start, end)
+
+
+@router.get("/monitoring/events")
+def monitoring_events(
+    start: date | None = None, end: date | None = None,
+    operation: str | None = Query(None, max_length=64), status: str | None = Query(None, max_length=64),
+    agent: str | None = Query(None, max_length=128), user: str | None = Query(None, max_length=128),
+    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
+    _operator: str = Depends(can_review),
+):
+    start, end = period(start, end)
+    with engine.connect() as conn:
+        return audit_entries(conn, start, end, operation, status, agent, user, offset, limit)
 
 
 @router.get("/rules", response_model=list[MaskRule])

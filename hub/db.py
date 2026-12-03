@@ -90,9 +90,16 @@ document_grants = Table(
 audit = Table(
     "audit_events", metadata, Column("id", Integer, primary_key=True),
     Column("request_id", String, nullable=False, index=True),
-    Column("time", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("time", DateTime(timezone=True), nullable=False, server_default=func.now(), index=True),
     Column("agent", String), Column("user_id", String), Column("operation", String),
     Column("status", String), Column("duration_ms", Float), Column("details", JSON),
+)
+answer_feedback = Table(
+    "answer_feedback", metadata,
+    Column("audit_id", ForeignKey("audit_events.id", ondelete="CASCADE"), primary_key=True),
+    Column("helpful", Boolean, nullable=False),
+    Column("comment", Text, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 jobs = Table(
     "jobs", metadata, Column("id", String, primary_key=True),

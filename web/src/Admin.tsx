@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from "react";
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 type Source = { id: string; name: string; kind: string; status: string | null; attempts: number | null };
 type Upload = { job_id: string; document_id: string; name: string; status: string; attempts: number };
@@ -14,15 +13,6 @@ const roleLabels = {
   security: "ИБ-специалист",
 };
 type DocumentPolicy = { id: string; title: string; restricted: boolean; principals: string[] };
-type Audit = {
-  id: number;
-  request_id: string;
-  operation: string;
-  status: string;
-  agent: string | null;
-  user_id: string | null;
-  details: { source_id?: string; hits?: { source_id: string }[] };
-};
 type Rule = {
   id: string; pattern: string; flags: string; priority: number; exclusions: string[];
   action: "replace" | "remove" | "tail" | "hmac"; scope: "both" | "index" | "delivery";
@@ -32,7 +22,6 @@ const newRule: Rule = {
   id: "", pattern: "", flags: "", priority: 100, exclusions: [], action: "replace",
   scope: "both", enabled: true, tail: 4,
 };
-type Count = { name: string; count: number };
 
 export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const [key, setKey] = useState("");
@@ -46,7 +35,6 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const [documents, setDocuments] = useState<DocumentPolicy[]>([]);
   const [documentPolicy, setDocumentPolicy] = useState<DocumentPolicy>();
   const [policyNotice, setPolicyNotice] = useState("");
-  const [events, setEvents] = useState<Audit[]>();
   const [rules, setRules] = useState<Rule[]>();
   const [draft, setDraft] = useState<Rule>();
   const [exclusions, setExclusions] = useState("");
@@ -57,7 +45,6 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
-  const [dimension, setDimension] = useState("agent");
 
   const authorization: Record<string, string> = csrfToken
     ? { "X-CSRF-Token": csrfToken }
@@ -102,12 +89,11 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   function open(event: FormEvent) {
     event.preventDefault();
     void operate(async () => {
-      const [nextSources, nextMatrix, nextEvents, nextRules, nextUploads, nextGroups, nextAccounts] = await Promise.all([
-        load<Source[]>("sources"), load<Matrix>("grants"), load<Audit[]>("audit"), load<Rule[]>("rules"), load<Upload[]>("uploads"), load<AccessGroup[]>("groups"), load<Account[]>("users"),
+      const [nextSources, nextMatrix, nextRules, nextUploads, nextGroups, nextAccounts] = await Promise.all([
+        load<Source[]>("sources"), load<Matrix>("grants"), load<Rule[]>("rules"), load<Upload[]>("uploads"), load<AccessGroup[]>("groups"), load<Account[]>("users"),
       ]);
       setSources(nextSources);
       setMatrix(nextMatrix);
-      setEvents(nextEvents);
       setRules(nextRules);
       setUploads(nextUploads ?? []);
       setGroups(nextGroups);
@@ -199,15 +185,6 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
     });
   }
 
-  const counts = new Map<string, number>();
-  for (const event of events ?? []) {
-    const groups = dimension === "source"
-      ? [...new Set([event.details.source_id, ...(event.details.hits ?? []).map((hit) => hit.source_id)].filter(Boolean))]
-      : [dimension === "agent" ? event.agent : event.user_id];
-    for (const group of groups) if (group) counts.set(group, (counts.get(group) ?? 0) + 1);
-  }
-  const chart: Count[] = [...counts].map(([name, count]) => ({ name, count }));
-
   return (
     <section>
       <form className="admin-key-form" onSubmit={open}>
@@ -224,7 +201,6 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
           setDocuments([]);
           setDocumentPolicy(undefined);
           setPolicyNotice("");
-          setEvents(undefined);
           setRules(undefined);
           setDraft(undefined);
           setExclusions("");
@@ -489,20 +465,6 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
           <button disabled={busy || !sample || Boolean(draft && (!draft.id || !draft.pattern))}>Проверить</button>
         </form>
         {masked !== undefined && <div><h3>После</h3><p className="excerpt">{masked || "Пустой текст"}</p></div>}
-      </article>}
-      {events && <article><h2>Аудит</h2>
-        <label htmlFor="dimension">Группировать события</label>
-        <select id="dimension" value={dimension} onChange={(event) => setDimension(event.target.value)}>
-          <option value="agent">По агенту</option><option value="user">По пользователю</option>
-          <option value="source">По источнику</option>
-        </select>
-        {chart.length > 0 && <div style={{ height: 220 }}><ResponsiveContainer>
-          <BarChart data={chart}><CartesianGrid stroke="#30333c" /><XAxis dataKey="name" tick={{ fill: "#b6bac5" }} /><YAxis allowDecimals={false} tick={{ fill: "#b6bac5" }} />
-            <Tooltip contentStyle={{ background: "#1d2027", borderColor: "#49415f" }} labelStyle={{ color: "#e8eaf0" }} /><Bar dataKey="count" name="События" fill="#9278f5" /></BarChart>
-        </ResponsiveContainer></div>}
-        <div className="scroll"><table><thead><tr><th>Запрос</th><th>Операция</th><th>Статус</th></tr></thead>
-          <tbody>{events.map((event) => <tr key={event.id}><td>{event.request_id}</td>
-            <td>{event.operation}</td><td>{event.status}</td></tr>)}</tbody></table></div>
       </article>}
     </section>
   );
