@@ -1,21 +1,24 @@
 """Administrative operations use separate principals from document readers."""
 
 import hashlib
+
+import regex
 from pathlib import PurePath
+from typing import Literal
 from urllib.parse import unquote
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
-from hub.db import audit, engine, grants, jobs, principals, sources, uploads
+from hub.db import audit, documents, engine, grants, jobs, mask_config, principals, sources, uploads
 from hub.imports import FILE_EXTENSIONS
-from hub.masking import RULES, mask
+from hub.masking import MaskRule, index_version, mask, read_config, rules_from, use_rules, validate_rule
 
 router = APIRouter(prefix="/v1/admin", tags=["Administration"])
 operator_key = APIKeyHeader(name="X-Operator-Key", auto_error=False)
@@ -47,6 +50,8 @@ can_change_policy = authenticate({"platform_admin", "security"})
 
 class MaskSample(BaseModel):
     text: str = Field(max_length=10000)
+    rule: MaskRule | None = None
+    scope: Literal["delivery", "index"] = "delivery"
 
 
 class GrantChange(BaseModel):
@@ -97,7 +102,10 @@ async def upload_file(request: Request, operator: str = Depends(can_manage)):
     if extension not in FILE_EXTENSIONS:
         raise HTTPException(415, "unsupported_file_type")
     try:
-        title = mask(filename)
+        with engine.connect() as conn:
+            _, overrides = read_config(conn)
+        with use_rules(rules_from(overrides), "index"):
+            title = mask(filename)
     except TimeoutError:
         raise HTTPException(422, "mask_timeout") from None
     content = bytearray()
@@ -120,16 +128,73 @@ def audit_log(limit: int = Query(50, ge=1, le=500), _operator: str = Depends(can
     return [dict(row) for row in rows]
 
 
-@router.get("/rules")
+@router.get("/rules", response_model=list[MaskRule])
 def rule_list(_operator: str = Depends(can_review)):
-    return [{"id": name, "pattern": expression, "action": "replace"} for name, expression in RULES.items()]
+    with engine.connect() as conn:
+        _, overrides = read_config(conn)
+        return rules_from(overrides)
+
+
+def check_rule(rule):
+    try:
+        validate_rule(rule)
+    except regex.error:
+        raise HTTPException(422, "invalid_regex") from None
+    except TimeoutError:
+        raise HTTPException(422, "mask_timeout") from None
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+@router.put("/rules")
+def save_rule(rule: MaskRule, operator: str = Depends(can_change_policy)):
+    check_rule(rule)
+    with engine.begin() as conn:
+        conn.execute(insert(mask_config).values(id=1, revision=0, overrides={}).on_conflict_do_nothing())
+        revision, overrides = read_config(conn, lock=True)
+        previous = rules_from(overrides)
+        changed = overrides | {rule.id: rule.model_dump()}
+        if len(changed) > 64:
+            raise HTTPException(409, "rule_limit")
+        updated = rules_from(changed)
+        if previous == updated:
+            return {"revision": revision, "requeued": 0, "missing_originals": []}
+        conn.execute(update(mask_config).where(mask_config.c.id == 1).values(
+            revision=revision + 1, overrides=changed,
+        ))
+        requeued = 0
+        missing = []
+        if index_version(previous) != index_version(updated):
+            archived = select(uploads.c.job_id)
+            uploaded = jobs.c.id.startswith("upload-")
+            missing = list(conn.scalars(select(jobs.c.id).where(
+                uploaded, jobs.c.status == "published", jobs.c.id.not_in(archived),
+                jobs.c.id.in_(select(documents.c.source_id).where(documents.c.published_version.is_not(None))),
+            )))
+            result = conn.execute(update(jobs).where(
+                ~uploaded | jobs.c.id.in_(archived),
+            ).values(status="pending", attempts=0))
+            requeued = result.rowcount
+        conn.execute(audit.insert().values(
+            request_id=str(uuid4()), user_id=operator, operation="save_mask_rule", status="allow",
+            details={"rule_id": rule.id, "revision": revision + 1, "requeued": requeued,
+                     "missing_originals": len(missing)},
+        ))
+    return {"revision": revision + 1, "requeued": requeued, "missing_originals": missing}
 
 
 @router.post("/rules/test")
 def test_mask(sample: MaskSample, _operator: str = Depends(can_review)):
+    if sample.rule is not None:
+        check_rule(sample.rule)
+    with engine.connect() as conn:
+        _, overrides = read_config(conn)
+    if sample.rule is not None:
+        overrides = overrides | {sample.rule.id: sample.rule.model_dump()}
     events = []
     try:
-        cleaned = mask(sample.text, events, "sample")
+        with use_rules(rules_from(overrides), sample.scope):
+            cleaned = mask(sample.text, events, "sample")
     except TimeoutError:
         raise HTTPException(422, "mask_timeout") from None
     return {"text": cleaned, "matches": events}

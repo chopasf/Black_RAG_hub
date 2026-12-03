@@ -14,11 +14,11 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from hub.db import audit, chunks, documents, engine, grants, jobs, principals, sources, uploads, versions
+from hub.db import audit, chunks, documents, engine, grants, jobs, principals, retired_index_versions, sources, uploads, versions
 from hub.index import index
 from hub.connectors import ImportedDocument
 from hub.imports import FILE_EXTENSIONS, configured_sources, file_document, snapshot
-from hub.masking import RULESET, mask
+from hub.masking import index_version, mask, read_config, rules_from, use_rules
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +64,7 @@ def seed():
             conn.execute(insert(grants).values(principal_id=principal, source_id=source).on_conflict_do_nothing())
 
 
-def publish(conn, source, item):
+def publish(conn, source, item, rules_version):
     events = []
     title = mask(item.title, events, "title")
     cleaned = mask(item.body, events, "body")
@@ -73,17 +73,17 @@ def publish(conn, source, item):
         source_url = None
     document_id = stable_id("document", source, item.external_id)
     revision = digest("\0".join((item.revision, cleaned, title, source_url or "")))
-    version_id = stable_id(document_id, revision, RULESET)
+    version_id = stable_id(document_id, revision, rules_version)
     conn.execute(insert(documents).values(
         id=document_id, source_id=source, external_id=digest(item.external_id),
     ).on_conflict_do_nothing())
-    current = conn.execute(select(documents.c.published_version).where(
+    current, withdrawn = conn.execute(select(documents.c.published_version, documents.c.withdrawn).where(
         documents.c.id == document_id,
-    ).with_for_update()).scalar_one()
-    if current == version_id:
+    ).with_for_update()).one()
+    if withdrawn or current == version_id:
         return
     conn.execute(insert(versions).values(
-        id=version_id, document_id=document_id, revision=revision, title=title, rules_version=RULESET, source_url=source_url,
+        id=version_id, document_id=document_id, revision=revision, title=title, rules_version=rules_version, source_url=source_url,
     ).on_conflict_do_nothing())
 
     rows = []
@@ -100,6 +100,10 @@ def publish(conn, source, item):
         conn.execute(insert(chunks).values(rows).on_conflict_do_nothing())
         index().put(rows)
     conn.execute(update(documents).where(documents.c.id == document_id).values(published_version=version_id))
+    obsolete = select(versions.c.id).where(
+        versions.c.document_id == document_id, versions.c.rules_version != rules_version,
+    )
+    conn.execute(insert(retired_index_versions).from_select(["version_id"], obsolete).on_conflict_do_nothing())
     conn.execute(audit.insert().values(
         request_id=version_id, operation="import", status="published",
         details={"source_id": source, "fragment_count": len(rows), "masking": events},
@@ -136,8 +140,11 @@ def run_job(kinds=None):
         state = "published"
         try:
             with conn.begin_nested():
-                for item in import_items(conn, job["id"]):
-                    publish(conn, job["id"], item)
+                _, overrides = read_config(conn)
+                rules = rules_from(overrides)
+                with use_rules(rules, "index"):
+                    for item in import_items(conn, job["id"]):
+                        publish(conn, job["id"], item, index_version(rules))
         except Exception as error:
             attempts = job["attempts"] + 1
             state = "failed" if attempts >= 3 else "pending"
@@ -145,8 +152,10 @@ def run_job(kinds=None):
                 request_id=stable_id("job", job["id"], str(attempts)),
                 operation="import", status="failed", details={"error_type": type(error).__name__},
             ))
-        if state != "pending" and job["id"].startswith("upload-"):
-            conn.execute(uploads.delete().where(uploads.c.job_id == job["id"]))
+        if state == "failed" and job["id"].startswith("upload-"):
+            has_archive = conn.scalar(select(documents.c.id).where(documents.c.source_id == job["id"]).limit(1))
+            if not has_archive:
+                conn.execute(uploads.delete().where(uploads.c.job_id == job["id"]))
         conn.execute(update(jobs).where(jobs.c.id == job["id"]).values(
             status=state, attempts=job["attempts"] + 1,
         ))
@@ -154,12 +163,30 @@ def run_job(kinds=None):
         return True
 
 
+def cleanup_retired_index():
+    with engine.begin() as conn:
+        item = conn.execute(select(versions.c.id, versions.c.document_id).join(
+            retired_index_versions, retired_index_versions.c.version_id == versions.c.id,
+        ).order_by(versions.c.id).limit(1)).mappings().first()
+        if item is None:
+            return False
+        active = conn.scalar(select(documents.c.published_version).where(
+            documents.c.id == item["document_id"],
+        ).with_for_update())
+        if active != item["id"]:
+            index().remove_versions([item["id"]])
+        conn.execute(retired_index_versions.delete().where(
+            retired_index_versions.c.version_id == item["id"],
+        ))
+    return True
+
+
 def unpublish(document_id):
     """Clear the PostgreSQL pointer before removing points. Safe to retry."""
     with engine.begin() as conn:
         result = conn.execute(update(documents).where(
             documents.c.id == document_id,
-        ).values(published_version=None))
+        ).values(published_version=None, withdrawn=True))
         if not result.rowcount:
             raise ValueError("unknown_document")
         conn.execute(audit.insert().values(
@@ -204,7 +231,12 @@ def main():
     index().initialize()
     seed()
     while True:
-        time.sleep(2 if run_job() else 5)
+        worked = run_job()
+        try:
+            worked = cleanup_retired_index() or worked
+        except Exception as error:
+            logger.warning("index_cleanup_retry error_type=%s", type(error).__name__)
+        time.sleep(2 if worked else 5)
 
 
 if __name__ == "__main__":

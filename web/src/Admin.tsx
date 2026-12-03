@@ -13,7 +13,15 @@ type Audit = {
   user_id: string | null;
   details: { source_id?: string; hits?: { source_id: string }[] };
 };
-type Rule = { id: string; pattern: string; action: string };
+type Rule = {
+  id: string; pattern: string; flags: string; priority: number; exclusions: string[];
+  action: "replace" | "remove" | "tail" | "hmac"; scope: "both" | "index" | "delivery";
+  enabled: boolean; tail: number;
+};
+const newRule: Rule = {
+  id: "", pattern: "", flags: "", priority: 100, exclusions: [], action: "replace",
+  scope: "both", enabled: true, tail: 4,
+};
 type Count = { name: string; count: number };
 
 export default function Admin() {
@@ -22,8 +30,12 @@ export default function Admin() {
   const [matrix, setMatrix] = useState<Matrix>();
   const [events, setEvents] = useState<Audit[]>();
   const [rules, setRules] = useState<Rule[]>();
+  const [draft, setDraft] = useState<Rule>();
+  const [exclusions, setExclusions] = useState("");
+  const [ruleNotice, setRuleNotice] = useState("");
+  const [testScope, setTestScope] = useState<"delivery" | "index">("delivery");
   const [sample, setSample] = useState("");
-  const [masked, setMasked] = useState("");
+  const [masked, setMasked] = useState<string>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
@@ -36,7 +48,16 @@ export default function Admin() {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.status === 403 && method === "GET") return undefined;
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      const error = await response.json().catch(() => undefined);
+      const messages: Record<string, string> = {
+        invalid_regex: "Некорректное регулярное выражение.",
+        empty_match: "Выражение совпадает с пустой строкой.",
+        mask_timeout: "Превышено время выполнения регулярного выражения.",
+        hmac_key_required: "Для HMAC задайте MASK_HMAC_KEY на сервере.",
+      };
+      throw new Error(messages[error?.detail] ?? `HTTP ${response.status}`);
+    }
     return response.json();
   }
 
@@ -125,8 +146,11 @@ export default function Admin() {
           setMatrix(undefined);
           setEvents(undefined);
           setRules(undefined);
+          setDraft(undefined);
+          setExclusions("");
+          setRuleNotice("");
           setSample("");
-          setMasked("");
+          setMasked(undefined);
           setError("");
           setUploadNotice("");
         }} />
@@ -163,25 +187,99 @@ export default function Admin() {
                 });
               }} /></td>)}</tr>)}</tbody></table></div>
       </article>}
-      {rules && <article><h2>Проверка правил маскирования</h2>
+      {rules && <article><h2>Правила маскирования</h2>
+        <label htmlFor="edit-rule">Выберите правило</label>
+        <select id="edit-rule" value={draft?.id && rules.some((rule) => rule.id === draft.id) ? draft.id : draft ? "__new" : ""}
+          disabled={busy} onChange={(event) => {
+            const value = event.target.value;
+            const selected = value === "__new" ? { ...newRule } : rules.find((rule) => rule.id === value);
+            setDraft(selected);
+            setExclusions(selected?.exclusions.join("\n") ?? "");
+            setRuleNotice("");
+            setMasked(undefined);
+          }}>
+          <option value="">Проверить текущий набор</option>
+          <option value="__new">Добавить правило</option>
+          {rules.map((rule) => <option value={rule.id} key={rule.id}>{rule.id}{rule.enabled ? "" : " · отключено"}</option>)}
+        </select>
+        {draft && <form onSubmit={(event) => {
+          event.preventDefault();
+          void operate(async () => {
+            const result = await load<{ requeued: number; missing_originals: string[] }>(
+              "rules", "PUT", { ...draft, exclusions: exclusions.split("\n").filter(Boolean) },
+            );
+            setRules(await load<Rule[]>("rules"));
+            await refreshSources();
+            if (result) {
+              setRuleNotice(
+                `Правило сохранено. Источников в очереди переиндексации: ${result.requeued}.` +
+                (result.missing_originals.length ? ` Нужна повторная загрузка файлов без оригинала: ${result.missing_originals.length}.` : ""),
+              );
+            }
+          });
+        }}>
+          <fieldset disabled={busy}>
+            <label htmlFor="rule-id">Идентификатор</label>
+            <input id="rule-id" required pattern="[A-Z][A-Z0-9_]{0,47}" maxLength={48} value={draft.id}
+              readOnly={rules.some((rule) => rule.id === draft.id)}
+              onChange={(event) => setDraft({ ...draft, id: event.target.value })} />
+            <label htmlFor="rule-pattern">Регулярное выражение</label>
+            <textarea id="rule-pattern" required maxLength={1000} value={draft.pattern}
+              onChange={(event) => setDraft({ ...draft, pattern: event.target.value })} />
+            <label htmlFor="rule-flags">Флаги i, m, s</label>
+            <input id="rule-flags" pattern="[ims]{0,3}" maxLength={3} value={draft.flags}
+              onChange={(event) => setDraft({ ...draft, flags: event.target.value })} />
+            <label htmlFor="rule-priority">Приоритет · меньшие значения срабатывают раньше</label>
+            <input id="rule-priority" type="number" min={0} max={10000} required value={draft.priority}
+              onChange={(event) => setDraft({ ...draft, priority: Number(event.target.value) })} />
+            <label htmlFor="rule-scope">Область применения</label>
+            <select id="rule-scope" value={draft.scope}
+              onChange={(event) => setDraft({ ...draft, scope: event.target.value as Rule["scope"] })}>
+              <option value="both">Индексация и выдача</option>
+              <option value="delivery">Только выдача</option>
+              <option value="index">Только индексация</option>
+            </select>
+            <label htmlFor="rule-action">Действие</label>
+            <select id="rule-action" value={draft.action}
+              onChange={(event) => setDraft({ ...draft, action: event.target.value as Rule["action"] })}>
+              <option value="replace">Заменить меткой</option>
+              <option value="remove">Удалить совпадение</option>
+              <option value="tail">Оставить хвост</option>
+              <option value="hmac">Заменить HMAC</option>
+            </select>
+            {draft.action === "tail" && <label>Символов в хвосте <input type="number" min={1} max={12} required
+              value={draft.tail} onChange={(event) => setDraft({ ...draft, tail: Number(event.target.value) })} /></label>}
+            <label htmlFor="rule-exclusions">Исключения · по одному точному совпадению на строку</label>
+            <textarea id="rule-exclusions" value={exclusions} onChange={(event) => setExclusions(event.target.value)} />
+            <label><input type="checkbox" checked={draft.enabled}
+              onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} /> Правило включено</label>
+            <button type="submit">Сохранить правило</button>
+          </fieldset>
+        </form>}
+        {ruleNotice && <p role="status">{ruleNotice}</p>}
+        <h3>Тестер</h3>
         <form onSubmit={(event) => {
           event.preventDefault();
           void operate(async () => {
-            const result = await load<{ text: string }>("rules/test", "POST", { text: sample });
+            const rule = draft ? { ...draft, exclusions: exclusions.split("\n").filter(Boolean) } : undefined;
+            const result = await load<{ text: string }>("rules/test", "POST", { text: sample, scope: testScope, rule });
             setMasked(result?.text ?? "");
           });
         }}>
+          <label htmlFor="test-scope">Проверить обработку</label>
+          <select id="test-scope" value={testScope}
+            onChange={(event) => setTestScope(event.target.value as "index" | "delivery")}>
+            <option value="delivery">При выдаче</option>
+            <option value="index">При индексации</option>
+          </select>
           <label htmlFor="sample">До</label>
           <textarea id="sample" value={sample} maxLength={10000} onChange={(event) => {
             setSample(event.target.value);
-            setMasked("");
+            setMasked(undefined);
           }} />
-          <button disabled={busy || !sample}>Проверить</button>
+          <button disabled={busy || !sample || Boolean(draft && (!draft.id || !draft.pattern))}>Проверить</button>
         </form>
-        {masked && <div><h3>После</h3><p className="excerpt">{masked}</p></div>}
-        <details><summary>Предустановленные правила</summary>
-          <ul>{rules.map((rule) => <li className="excerpt" key={rule.id}><strong>{rule.id}</strong> · <code>{rule.pattern}</code></li>)}</ul>
-        </details>
+        {masked !== undefined && <div><h3>После</h3><p className="excerpt">{masked || "Пустой текст"}</p></div>}
       </article>}
       {events && <article><h2>Аудит</h2>
         <label htmlFor="dimension">Группировать события</label>

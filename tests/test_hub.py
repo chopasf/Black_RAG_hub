@@ -14,7 +14,8 @@ from hub.connectors import github_documents
 from hub.db import audit, grants, metadata
 from hub.generation import Completion
 from hub.index import COLLECTION, SearchIndex
-from hub.masking import PATTERNS, mask
+from hub import masking
+from hub.masking import mask
 
 
 def test_masking_and_timeout(monkeypatch):
@@ -24,10 +25,10 @@ def test_masking_and_timeout(monkeypatch):
     assert {event["rule_id"] for event in events} == {"EMAIL", "TOKEN_URL"}
 
     class BrokenPattern:
-        def subn(self, *args, **kwargs):
+        def sub(self, *args, **kwargs):
             raise TimeoutError
 
-    monkeypatch.setitem(PATTERNS, "test", BrokenPattern())
+    monkeypatch.setattr(masking, "compile_pattern", lambda *_: BrokenPattern())
     with pytest.raises(TimeoutError):
         mask("sensitive")
 
@@ -363,7 +364,7 @@ def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
     source = queued.json()["source_id"]
     assert worker.run_job({source})
     with engine.begin() as conn:
-        assert conn.execute(uploads.select()).first() is None
+        assert conn.execute(uploads.select()).first() is not None
     assert "synthetic.upload@example.invalid" not in repr(store.indexed)
     query = {"query": "UPL-764"}
     assert client.post("/v1/answer", headers=auth("alice"), json=query).json()["status"] == "insufficient_evidence"
@@ -376,3 +377,58 @@ def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
     url = reply["citations"][0]["url"]
     assert client.get(url, headers=auth("alice")).status_code == 200
     assert client.get(url, headers=auth("bob")).status_code == 404
+    saved = client.request("PUT", "/v1/admin/rules", headers=headers, json={
+        "id": "GUIDE", "pattern": "test guide", "scope": "index",
+    })
+    assert saved.status_code == 200 and saved.json()["missing_originals"] == []
+    assert worker.run_job({source})
+    assert worker.cleanup_retired_index()
+    updated = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert "[GUIDE]" in updated["answer"]
+    assert updated["citations"][0]["version_id"] != reply["citations"][0]["version_id"]
+
+
+def test_saved_mask_rule_changes_delivery_and_reindexes(scenario, monkeypatch):
+    from hub.db import documents, jobs, versions
+
+    client, engine, store = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    monkeypatch.setenv("RERANKER", "rrf")
+    worker.seed()
+    headers = {"X-Operator-Key": "synthetic-operator-test-key"}
+    query = {"query": "OPS-208"}
+
+    def get_answer():
+        return client.post("/v1/answer", headers=auth("alice"), json=query).json()
+
+    old = get_answer()["citations"][0]
+    assert "Orion" in old["text"]
+    draft = {"id": "NODE", "pattern": "orion", "flags": "i", "scope": "delivery"}
+    preview = client.post("/v1/admin/rules/test", headers=headers, json={"text": "Orion", "rule": draft})
+    assert preview.json()["text"] == "[NODE]"
+    assert "Orion" in get_answer()["answer"]
+
+    response = client.request("PUT", "/v1/admin/rules", headers=headers, json=draft)
+    assert response.status_code == 200 and response.json()["requeued"] == 0
+    assert "[NODE]" in get_answer()["answer"]
+    body = client.get(old["url"], headers=auth("alice")).json()
+    assert "[NODE]" in body["fragments"][0]["text"]
+    bad = client.request("PUT", "/v1/admin/rules", headers=headers, json={**draft, "pattern": "("})
+    assert bad.status_code == 422
+
+    response = client.request("PUT", "/v1/admin/rules", headers=headers, json={**draft, "scope": "both"})
+    assert response.status_code == 200 and response.json()["requeued"] >= 2
+    assert worker.run_job({"internal"})
+    assert worker.cleanup_retired_index()
+    new = get_answer()["citations"][0]
+    assert new["version_id"] != old["version_id"]
+    assert all(point["version_id"] != old["version_id"] for point in store.indexed)
+    assert next(point for point in store.indexed if point["version_id"] == new["version_id"])["text"].count("Orion") == 0
+    with engine.connect() as conn:
+        assert conn.scalar(jobs.select().with_only_columns(jobs.c.status).where(jobs.c.id == "internal")) == "published"
+        assert conn.scalar(versions.select().with_only_columns(versions.c.rules_version).where(
+            versions.c.id == new["version_id"],
+        )) != "1"
+        assert conn.scalar(documents.select().with_only_columns(documents.c.published_version).where(
+            documents.c.id == new["document_id"],
+        )) == new["version_id"]

@@ -20,7 +20,7 @@ from hub.admin import router as admin_router
 from hub.db import audit, chunks, engine, principals, sources, versions, visible_documents
 from hub.generation import generate
 from hub.index import index
-from hub.masking import mask
+from hub.masking import mask, read_config, rules_from, use_rules
 
 app = FastAPI(title="RAG Hub", version="0.1.0")
 app.include_router(admin_router)
@@ -104,7 +104,11 @@ def audited(operation, key, bearer):
             user = lookup(conn, bearer.credentials, "user") if bearer else None
         if not agent or not user:
             raise HTTPException(401, "invalid_credentials")
-        yield request_id, (agent, user), details
+        with engine.connect() as conn:
+            revision, overrides = read_config(conn)
+        details["mask_rules_revision"] = revision
+        with use_rules(rules_from(overrides), "delivery"):
+            yield request_id, (agent, user), details
     except HTTPException as error:
         status = error.detail
         raise HTTPException(error.status_code, {"status": status, "request_id": request_id}) from None
@@ -124,6 +128,13 @@ def audited(operation, key, bearer):
                 ))
         except SQLAlchemyError:
             raise HTTPException(503, {"status": "audit_unavailable", "request_id": request_id}) from None
+
+
+def require_current_mask_rules(details):
+    with engine.connect() as conn:
+        revision, _ = read_config(conn)
+    if revision != details["mask_rules_revision"]:
+        raise HTTPException(503, "mask_rules_changed_retry")
 
 
 def current(identities):
@@ -201,6 +212,7 @@ def search(body: Query, key: str = Depends(agent_key), bearer: HTTPAuthorization
     with audited("search", key, bearer) as (request_id, identities, details):
         _, hits = retrieve(body, identities, details)
         record_hits(details, hits)
+        require_current_mask_rules(details)
         return SearchResult(request_id=request_id, hits=hits)
 
 
@@ -211,10 +223,12 @@ def answer(body: Query, key: str = Depends(agent_key), bearer: HTTPAuthorization
         hits = active_hits(hits, identities)
         record_hits(details, hits)
         if hits:
+            require_current_mask_rules(details)
             try:
                 completion, usage = generate(query, hits)
             except Exception:
                 raise HTTPException(502, "provider_error") from None
+            require_current_mask_rules(details)
             details.update(usage)
             by_id = {hit.chunk_id: hit for hit in hits}
             cited = list(dict.fromkeys(completion.chunk_ids))
@@ -242,6 +256,7 @@ def source_list(key: str = Depends(agent_key), bearer: HTTPAuthorizationCredenti
         with engine.connect() as conn:
             rows = conn.execute(select(sources).where(sources.c.id.in_(source_ids))).mappings().all()
         current_ids = {doc["source_id"] for doc in current(identities).values()}
+        require_current_mask_rules(details)
         return [SourceResult(
             id=row["id"], name=mask(row["name"], details["masking"], "source"), kind=row["kind"],
         ) for row in rows if row["id"] in current_ids]
@@ -275,6 +290,7 @@ def document(
         )
         if version not in current(identities):
             raise HTTPException(404, "document_unavailable")
+        require_current_mask_rules(details)
         details["version_id"] = version
         details["chunk_ids"] = [row["id"] for row in rows]
         return result

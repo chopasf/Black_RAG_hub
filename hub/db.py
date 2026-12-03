@@ -3,8 +3,8 @@
 import os
 
 from sqlalchemy import (
-    JSON, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, MetaData, String, Table,
-    Text, UniqueConstraint, create_engine, func, select,
+    JSON, Boolean, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, MetaData, String, Table,
+    Text, UniqueConstraint, create_engine, false, func, select,
 )
 
 metadata = MetaData()
@@ -17,6 +17,7 @@ documents = Table(
     Column("source_id", ForeignKey("sources.id"), nullable=False),
     Column("external_id", String, nullable=False),
     Column("published_version", String),
+    Column("withdrawn", Boolean, nullable=False, server_default=false()),
     UniqueConstraint("source_id", "external_id"),
 )
 versions = Table(
@@ -56,6 +57,17 @@ uploads = Table(
     Column("job_id", ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True),
     Column("extension", String(5), nullable=False),
     Column("content", LargeBinary, nullable=False),
+)
+
+mask_config = Table(
+    "mask_config", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("revision", Integer, nullable=False),
+    Column("overrides", JSON, nullable=False),
+)
+retired_index_versions = Table(
+    "retired_index_versions", metadata,
+    Column("version_id", ForeignKey("versions.id"), primary_key=True),
 )
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://rag:rag@localhost/rag")
