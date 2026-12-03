@@ -2,8 +2,10 @@ import { useState, type FormEvent } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 type Source = { id: string; name: string; kind: string; status: string | null; attempts: number | null };
+type Upload = { job_id: string; document_id: string; name: string; status: string; attempts: number };
 type Grant = { principal_id: string; source_id: string };
 type Matrix = { subjects: { id: string; kind: string }[]; sources: string[]; grants: Grant[] };
+type DocumentPolicy = { id: string; title: string; restricted: boolean; principals: string[] };
 type Audit = {
   id: number;
   request_id: string;
@@ -24,10 +26,15 @@ const newRule: Rule = {
 };
 type Count = { name: string; count: number };
 
-export default function Admin() {
+export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const [key, setKey] = useState("");
   const [sources, setSources] = useState<Source[]>();
+  const [uploads, setUploads] = useState<Upload[]>([]);
   const [matrix, setMatrix] = useState<Matrix>();
+  const [documentSource, setDocumentSource] = useState("");
+  const [documents, setDocuments] = useState<DocumentPolicy[]>([]);
+  const [documentPolicy, setDocumentPolicy] = useState<DocumentPolicy>();
+  const [policyNotice, setPolicyNotice] = useState("");
   const [events, setEvents] = useState<Audit[]>();
   const [rules, setRules] = useState<Rule[]>();
   const [draft, setDraft] = useState<Rule>();
@@ -41,10 +48,14 @@ export default function Admin() {
   const [uploadNotice, setUploadNotice] = useState("");
   const [dimension, setDimension] = useState("agent");
 
+  const authorization: Record<string, string> = csrfToken
+    ? { "X-CSRF-Token": csrfToken }
+    : { "X-Operator-Key": key };
+
   async function load<T>(path: string, method = "GET", body?: unknown): Promise<T | undefined> {
     const response = await fetch(`/v1/admin/${path}`, {
       method,
-      headers: { "X-Operator-Key": key, "Content-Type": "application/json" },
+      headers: { ...authorization, "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.status === 403 && method === "GET") return undefined;
@@ -76,23 +87,30 @@ export default function Admin() {
   function open(event: FormEvent) {
     event.preventDefault();
     void operate(async () => {
-      const [nextSources, nextMatrix, nextEvents, nextRules] = await Promise.all([
-        load<Source[]>("sources"), load<Matrix>("grants"), load<Audit[]>("audit"), load<Rule[]>("rules"),
+      const [nextSources, nextMatrix, nextEvents, nextRules, nextUploads] = await Promise.all([
+        load<Source[]>("sources"), load<Matrix>("grants"), load<Audit[]>("audit"), load<Rule[]>("rules"), load<Upload[]>("uploads"),
       ]);
       setSources(nextSources);
       setMatrix(nextMatrix);
       setEvents(nextEvents);
       setRules(nextRules);
+      setUploads(nextUploads ?? []);
       if (!nextSources && !nextMatrix) setError("Ключ не даёт доступа к администрированию.");
     });
   }
 
   async function refreshSources() {
-    const [nextSources, nextMatrix] = await Promise.all([
-      load<Source[]>("sources"), load<Matrix>("grants"),
+    const [nextSources, nextMatrix, nextUploads] = await Promise.all([
+      load<Source[]>("sources"), load<Matrix>("grants"), load<Upload[]>("uploads"),
     ]);
     setSources(nextSources);
     setMatrix(nextMatrix);
+    setUploads(nextUploads ?? []);
+    if (documentSource) {
+      const updated = await load<DocumentPolicy[]>(`documents?source_id=${encodeURIComponent(documentSource)}`) ?? [];
+      setDocuments(updated);
+      setDocumentPolicy((current) => updated.find((doc) => doc.id === current?.id));
+    }
   }
 
   function upload(event: FormEvent<HTMLFormElement>) {
@@ -112,7 +130,7 @@ export default function Admin() {
       const response = await fetch("/v1/admin/uploads", {
         method: "POST",
         headers: {
-          "X-Operator-Key": key,
+          ...authorization,
           "X-Upload-Filename": encodeURIComponent(file.name),
           "Content-Type": "application/octet-stream",
         },
@@ -122,7 +140,7 @@ export default function Admin() {
       if (response.status === 415) throw new Error("Этот формат не поддерживается.");
       if (!response.ok) throw new Error(`Загрузка не удалась · HTTP ${response.status}`);
       form.reset();
-      setUploadNotice("Файл принят. После индексации обновите статус и выдайте доступ агенту и пользователю.");
+      setUploadNotice("Файл принят. После индексации обновите статус и откройте «Загруженные файлы» в разделе доступа к документам.");
       await refreshSources();
     });
   }
@@ -138,12 +156,17 @@ export default function Admin() {
 
   return (
     <section>
-      <form onSubmit={open}>
-        <label htmlFor="operator">Ключ оператора</label>
+      <form className="admin-key-form" onSubmit={open}>
+        {!csrfToken && <><label htmlFor="operator">Ключ оператора</label>
         <input id="operator" type="password" autoComplete="off" disabled={busy} value={key} onChange={(event) => {
           setKey(event.target.value);
           setSources(undefined);
+          setUploads([]);
           setMatrix(undefined);
+          setDocumentSource("");
+          setDocuments([]);
+          setDocumentPolicy(undefined);
+          setPolicyNotice("");
           setEvents(undefined);
           setRules(undefined);
           setDraft(undefined);
@@ -153,8 +176,8 @@ export default function Admin() {
           setMasked(undefined);
           setError("");
           setUploadNotice("");
-        }} />
-        <button disabled={!key || busy}>Загрузить данные</button>
+        }} /></>}
+        <button disabled={(!csrfToken && !key) || busy}>Загрузить данные</button>
       </form>
       {error && <p role="alert">{error}</p>}
       {sources && <article>
@@ -165,16 +188,22 @@ export default function Admin() {
           <button type="submit" disabled={busy}>Загрузить файл</button>
         </form>
         {uploadNotice && <p role="status">{uploadNotice}</p>}
+        {uploads.length > 0 && <>
+          <button type="button" disabled={busy} onClick={() => void operate(refreshSources)}>Обновить статус загрузок</button>
+          <table><thead><tr><th>Файл</th><th>Статус</th><th>Попытки</th></tr></thead>
+            <tbody>{uploads.map((file) => <tr key={file.job_id}><td>{file.name}</td>
+              <td>{file.status}</td><td>{file.attempts}</td></tr>)}</tbody></table>
+        </>}
       </article>}
       {sources && <article><h2>Синхронизация</h2>
         <button type="button" disabled={busy} onClick={() => void operate(refreshSources)}>Обновить статус</button>
         <table><thead><tr><th>Источник</th><th>Тип</th><th>Статус</th><th>Попытки</th></tr></thead>
-          <tbody>{sources.map((source) => <tr key={source.id}><td title={source.id}>{source.name}</td><td>{source.kind}</td>
+          <tbody>{sources.filter((source) => source.id !== "uploads").map((source) => <tr key={source.id}><td title={source.id}>{source.name}</td><td>{source.kind}</td>
             <td>{source.status ?? "—"}</td><td>{source.attempts ?? 0}</td></tr>)}</tbody></table>
       </article>}
       {matrix && <article><h2>Доступ к источникам</h2>
         <div className="scroll"><table><thead><tr><th>Принципал</th>
-          {matrix.sources.map((source) => <th key={source} title={source}>{sources?.find((item) => item.id === source)?.name ?? source}</th>)}</tr></thead>
+          {matrix.sources.map((source) => <th key={source} title={source}>{sources?.find((item) => item.id === source)?.name ?? (source === "uploads" ? "Загруженные файлы" : source)}</th>)}</tr></thead>
           <tbody>{matrix.subjects.map((subject) => <tr key={subject.id}><td>{subject.id} · {subject.kind}</td>
             {matrix.sources.map((source) => <td key={source}><input type="checkbox" disabled={busy}
               aria-label={`Доступ ${subject.id} к ${source}`}
@@ -186,6 +215,65 @@ export default function Admin() {
                   setMatrix(await load<Matrix>("grants"));
                 });
               }} /></td>)}</tr>)}</tbody></table></div>
+      </article>}
+      {matrix && <article><h2>Доступ к документам</h2>
+        <label htmlFor="document-source">Источник</label>
+        <select id="document-source" disabled={busy} value={documentSource} onChange={(event) => {
+          const value = event.target.value;
+          setDocumentSource(value);
+          setDocuments([]);
+          setDocumentPolicy(undefined);
+          setPolicyNotice("");
+          if (value) void operate(async () => {
+            setDocuments(await load<DocumentPolicy[]>(`documents?source_id=${encodeURIComponent(value)}`) ?? []);
+          });
+        }}>
+          <option value="">Выберите источник</option>
+          {matrix.sources.map((source) => <option value={source} key={source}>
+            {sources?.find((item) => item.id === source)?.name ?? (source === "uploads" ? "Загруженные файлы" : source)}
+          </option>)}
+        </select>
+        {documentSource && <><label htmlFor="policy-document">Документ</label>
+          <select id="policy-document" disabled={busy} value={documentPolicy?.id ?? ""} onChange={(event) => {
+            setDocumentPolicy(documents.find((doc) => doc.id === event.target.value));
+            setPolicyNotice("");
+          }}>
+            <option value="">{documents.length ? "Выберите документ" : "Нет опубликованных документов"}</option>
+            {documents.map((doc) => <option value={doc.id} key={doc.id}>{doc.title}</option>)}
+          </select>
+        </>}
+        {documentPolicy && <form onSubmit={(event) => {
+          event.preventDefault();
+          void operate(async () => {
+            await load(`documents/${documentPolicy.id}/access`, "PUT", {
+              restricted: documentPolicy.restricted, principals: documentPolicy.principals,
+            });
+            const updated = await load<DocumentPolicy[]>(`documents?source_id=${encodeURIComponent(documentSource)}`) ?? [];
+            setDocuments(updated);
+            setDocumentPolicy(updated.find((doc) => doc.id === documentPolicy.id));
+            setPolicyNotice("Права документа сохранены.");
+          });
+        }}>
+          <label><input type="checkbox" checked={documentPolicy.restricted} disabled={busy}
+            onChange={(event) => setDocumentPolicy({ ...documentPolicy, restricted: event.target.checked })} />
+            {" "}Ограничить доступ к документу</label>
+          {documentPolicy.restricted && <fieldset disabled={busy}>
+            <legend>Разрешённые агенты и пользователи</legend>
+            <p>Для чтения нужны права и на источник, и на этот документ.</p>
+            {matrix.subjects.map((subject) => <label key={subject.id}>
+              <input type="checkbox" checked={documentPolicy.principals.includes(subject.id)}
+                onChange={(event) => {
+                  const principals = event.target.checked
+                    ? [...documentPolicy.principals, subject.id]
+                    : documentPolicy.principals.filter((id) => id !== subject.id);
+                  setDocumentPolicy({ ...documentPolicy, principals });
+                }} />
+              {" "}{subject.id} · {subject.kind}
+            </label>)}
+          </fieldset>}
+          <button type="submit" disabled={busy}>Сохранить доступ</button>
+        </form>}
+        {policyNotice && <p role="status">{policyNotice}</p>}
       </article>}
       {rules && <article><h2>Правила маскирования</h2>
         <label htmlFor="edit-rule">Выберите правило</label>
@@ -288,8 +376,8 @@ export default function Admin() {
           <option value="source">По источнику</option>
         </select>
         {chart.length > 0 && <div style={{ height: 220 }}><ResponsiveContainer>
-          <BarChart data={chart}><CartesianGrid stroke="#d5deeb" /><XAxis dataKey="name" /><YAxis allowDecimals={false} />
-            <Tooltip /><Bar dataKey="count" name="События" fill="#234da8" /></BarChart>
+          <BarChart data={chart}><CartesianGrid stroke="#30333c" /><XAxis dataKey="name" tick={{ fill: "#b6bac5" }} /><YAxis allowDecimals={false} tick={{ fill: "#b6bac5" }} />
+            <Tooltip contentStyle={{ background: "#1d2027", borderColor: "#49415f" }} labelStyle={{ color: "#e8eaf0" }} /><Bar dataKey="count" name="События" fill="#9278f5" /></BarChart>
         </ResponsiveContainer></div>}
         <div className="scroll"><table><thead><tr><th>Запрос</th><th>Операция</th><th>Статус</th></tr></thead>
           <tbody>{events.map((event) => <tr key={event.id}><td>{event.request_id}</td>

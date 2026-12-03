@@ -14,7 +14,10 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from hub.db import audit, chunks, documents, engine, grants, jobs, principals, retired_index_versions, sources, uploads, versions
+from hub.db import (
+    UPLOAD_SOURCE_ID, UPLOAD_SOURCE_NAME, audit, chunks, documents, engine, file_uploads, grants, jobs,
+    principals, retired_index_versions, sources, upload_document_id, uploads, versions,
+)
 from hub.index import index
 from hub.connectors import ImportedDocument
 from hub.imports import FILE_EXTENSIONS, configured_sources, file_document, snapshot
@@ -37,6 +40,9 @@ def seed():
             conn.execute(insert(principals).values(
                 id=name, kind=kind, token_hash=digest(f"demo-{name}-local"),
             ).on_conflict_do_nothing())
+        conn.execute(insert(sources).values(
+            id=UPLOAD_SOURCE_ID, name=UPLOAD_SOURCE_NAME, kind="file",
+        ).on_conflict_do_nothing())
         for source, kind in configured_sources().items():
             conn.execute(insert(sources).values(id=source, name=source, kind=kind).on_conflict_do_nothing())
             conn.execute(insert(jobs).values(id=source, status="pending", attempts=0).on_conflict_do_nothing())
@@ -71,11 +77,12 @@ def publish(conn, source, item, rules_version):
     source_url = mask(item.url, events, "source_url") if item.url else None
     if source_url and (urlsplit(source_url).scheme != "https" or "[" in source_url):
         source_url = None
-    document_id = stable_id("document", source, item.external_id)
+    is_upload = source == UPLOAD_SOURCE_ID
+    document_id = upload_document_id(item.external_id) if is_upload else stable_id("document", source, item.external_id)
     revision = digest("\0".join((item.revision, cleaned, title, source_url or "")))
     version_id = stable_id(document_id, revision, rules_version)
     conn.execute(insert(documents).values(
-        id=document_id, source_id=source, external_id=digest(item.external_id),
+        id=document_id, source_id=source, external_id=digest(item.external_id), restricted=is_upload,
     ).on_conflict_do_nothing())
     current, withdrawn = conn.execute(select(documents.c.published_version, documents.c.withdrawn).where(
         documents.c.id == document_id,
@@ -113,8 +120,8 @@ def publish(conn, source, item, rules_version):
 def import_items(conn, source_id):
     if not source_id.startswith("upload-"):
         return snapshot(source_id)
-    row = conn.execute(select(uploads, sources.c.name).join(
-        sources, sources.c.id == uploads.c.job_id,
+    row = conn.execute(select(uploads, file_uploads.c.name).join(
+        file_uploads, file_uploads.c.job_id == uploads.c.job_id,
     ).where(uploads.c.job_id == source_id)).mappings().one()
     if row["extension"] not in FILE_EXTENSIONS:
         raise ValueError("unsupported_file")
@@ -138,13 +145,15 @@ def run_job(kinds=None):
         if job is None:
             return False
         state = "published"
+        is_upload = job["id"].startswith("upload-")
+        source_id = UPLOAD_SOURCE_ID if is_upload else job["id"]
         try:
             with conn.begin_nested():
                 _, overrides = read_config(conn)
                 rules = rules_from(overrides)
                 with use_rules(rules, "index"):
                     for item in import_items(conn, job["id"]):
-                        publish(conn, job["id"], item, index_version(rules))
+                        publish(conn, source_id, item, index_version(rules))
         except Exception as error:
             attempts = job["attempts"] + 1
             state = "failed" if attempts >= 3 else "pending"
@@ -152,8 +161,10 @@ def run_job(kinds=None):
                 request_id=stable_id("job", job["id"], str(attempts)),
                 operation="import", status="failed", details={"error_type": type(error).__name__},
             ))
-        if state == "failed" and job["id"].startswith("upload-"):
-            has_archive = conn.scalar(select(documents.c.id).where(documents.c.source_id == job["id"]).limit(1))
+        if state == "failed" and is_upload:
+            has_archive = conn.scalar(select(versions.c.id).where(
+                versions.c.document_id == upload_document_id(job["id"]),
+            ).limit(1))
             if not has_archive:
                 conn.execute(uploads.delete().where(uploads.c.job_id == job["id"]))
         conn.execute(update(jobs).where(jobs.c.id == job["id"]).values(

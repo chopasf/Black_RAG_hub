@@ -1,6 +1,5 @@
 """REST entry points for the shared catalog and retrieval policy."""
 
-import hashlib
 import math
 import os
 import re
@@ -17,13 +16,15 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from hub.admin import router as admin_router
-from hub.db import audit, chunks, engine, principals, sources, versions, visible_documents
+from hub.auth import reading_identities, router as auth_router
+from hub.db import audit, chunks, engine, sources, versions, visible_documents
 from hub.generation import ProviderFailure, generate
 from hub.index import index
 from hub.masking import mask, read_config, rules_from, use_rules
 
 app = FastAPI(title="RAG Hub", version="0.1.0")
 app.include_router(admin_router)
+app.include_router(auth_router)
 agent_key = APIKeyHeader(name="X-Agent-Key", auto_error=False)
 user_token = HTTPBearer(auto_error=False)
 
@@ -72,6 +73,14 @@ class DocumentResult(BaseModel):
     fragments: list[dict]
 
 
+@app.middleware("http")
+async def prevent_authenticated_response_caching(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/v1/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.exception_handler(RequestValidationError)
 def invalid_request(_request: Request, _error: RequestValidationError):
     return JSONResponse(status_code=422, content={"detail": "invalid_request"})
@@ -82,17 +91,8 @@ def health():
     return {"status": "up"}
 
 
-def lookup(conn, token, kind):
-    if not token:
-        return None
-    return conn.execute(select(principals.c.id).where(
-        principals.c.kind == kind,
-        principals.c.token_hash == hashlib.sha256(token.encode()).hexdigest(),
-    )).scalar_one_or_none()
-
-
 @contextmanager
-def audited(operation, key, bearer):
+def audited(operation, request, key, bearer):
     request_id = str(uuid4())
     start = time.monotonic()
     status = "allow"
@@ -100,8 +100,7 @@ def audited(operation, key, bearer):
     details = {"masking": []}
     try:
         with engine.connect() as conn:
-            agent = lookup(conn, key, "agent")
-            user = lookup(conn, bearer.credentials, "user") if bearer else None
+            agent, user = reading_identities(conn, request, key, bearer)
         if not agent or not user:
             raise HTTPException(401, "invalid_credentials")
         with engine.connect() as conn:
@@ -208,8 +207,8 @@ def record_hits(details, hits):
 
 
 @app.post("/v1/search", response_model=SearchResult)
-def search(body: Query, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
-    with audited("search", key, bearer) as (request_id, identities, details):
+def search(body: Query, request: Request, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
+    with audited("search", request, key, bearer) as (request_id, identities, details):
         _, hits = retrieve(body, identities, details)
         record_hits(details, hits)
         require_current_mask_rules(details)
@@ -217,8 +216,8 @@ def search(body: Query, key: str = Depends(agent_key), bearer: HTTPAuthorization
 
 
 @app.post("/v1/answer", response_model=AnswerResult)
-def answer(body: Query, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
-    with audited("answer", key, bearer) as (request_id, identities, details):
+def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
+    with audited("answer", request, key, bearer) as (request_id, identities, details):
         query, hits = retrieve(body, identities, details)
         hits = active_hits(hits, identities)
         record_hits(details, hits)
@@ -255,8 +254,8 @@ def answer(body: Query, key: str = Depends(agent_key), bearer: HTTPAuthorization
 
 
 @app.get("/v1/sources", response_model=list[SourceResult])
-def source_list(key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
-    with audited("sources", key, bearer) as (_, identities, details):
+def source_list(request: Request, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
+    with audited("sources", request, key, bearer) as (_, identities, details):
         source_ids = {doc["source_id"] for doc in current(identities).values()}
         with engine.connect() as conn:
             rows = conn.execute(select(sources).where(sources.c.id.in_(source_ids))).mappings().all()
@@ -269,10 +268,11 @@ def source_list(key: str = Depends(agent_key), bearer: HTTPAuthorizationCredenti
 
 @app.get("/v1/documents/{document_id}", response_model=DocumentResult)
 def document(
+    request: Request,
     document_id: UUID, version_id: UUID | None = None, chunk_id: UUID | None = None,
     key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token),
 ):
-    with audited("document", key, bearer) as (_, identities, details):
+    with audited("document", request, key, bearer) as (_, identities, details):
         allowed = current(identities)
         version = next((v for v, doc in allowed.items() if doc["id"] == str(document_id)), None)
         if version is None or (version_id is not None and version != str(version_id)):

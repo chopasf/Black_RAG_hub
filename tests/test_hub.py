@@ -75,9 +75,13 @@ def test_hybrid_filters():
 
 @pytest.fixture
 def scenario(monkeypatch):
+    from hub import auth as auth_module
+
+    monkeypatch.setenv("RAG_DEMO_AUTH", "1")
     engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     metadata.create_all(engine)
     monkeypatch.setattr(api, "engine", engine)
+    monkeypatch.setattr(auth_module, "engine", engine)
     monkeypatch.setattr(admin, "engine", engine)
     monkeypatch.setattr(worker, "engine", engine)
 
@@ -362,7 +366,10 @@ def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
     queued = client.post("/v1/admin/uploads", headers=headers, content=content)
     assert queued.status_code == 202
     source = queued.json()["source_id"]
-    assert worker.run_job({source})
+    job_id = queued.json()["job_id"]
+    document_id = queued.json()["document_id"]
+    assert source == "uploads"
+    assert worker.run_job({job_id})
     with engine.begin() as conn:
         assert conn.execute(uploads.select()).first() is not None
     assert "synthetic.upload@example.invalid" not in repr(store.indexed)
@@ -372,6 +379,19 @@ def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
         assert client.request("PUT", "/v1/admin/grants", headers=headers, json={
             "subject": subject, "source": source, "allowed": True,
         }).status_code == 200
+    assert client.post("/v1/answer", headers=auth("alice"), json=query).json()["status"] == "insufficient_evidence"
+    assert client.request("PUT", f"/v1/admin/documents/{document_id}/access", headers=headers, json={
+        "restricted": True, "principals": ["agent", "alice"],
+    }).status_code == 200
+    second = client.post("/v1/admin/uploads", headers={**headers, "X-Upload-Filename": "second.txt"},
+                         content=b"UPL-765 other guide.").json()
+    assert second["source_id"] == source and second["document_id"] != document_id
+    assert worker.run_job({second["job_id"]})
+    statuses = client.get("/v1/admin/uploads", headers=headers).json()
+    assert all(row["status"] == "published" for row in statuses)
+    assert client.post("/v1/answer", headers=auth("alice"), json={
+        "query": "UPL-765",
+    }).json()["status"] == "insufficient_evidence"
     reply = client.post("/v1/answer", headers=auth("alice"), json=query).json()
     assert reply["status"] == "ok" and "[EMAIL]" in reply["answer"]
     url = reply["citations"][0]["url"]
@@ -381,7 +401,7 @@ def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
         "id": "GUIDE", "pattern": "test guide", "scope": "index",
     })
     assert saved.status_code == 200 and saved.json()["missing_originals"] == []
-    assert worker.run_job({source})
+    assert worker.run_job({job_id})
     assert worker.cleanup_retired_index()
     updated = client.post("/v1/answer", headers=auth("alice"), json=query).json()
     assert "[GUIDE]" in updated["answer"]
@@ -496,3 +516,167 @@ def test_openrouter_errors_are_sanitized(scenario, monkeypatch, status, reason):
     assert event["details"].get("upstream_status") == (status if status != 200 else None)
     assert "synthetic-upstream-body" not in repr(event)
     assert "synthetic-openrouter-key" not in repr(event)
+
+
+def test_document_acl_restricts_one_document_without_reindexing(scenario, monkeypatch):
+    from hub.connectors import ImportedDocument
+
+    client, engine, _ = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    monkeypatch.setenv("RERANKER", "rrf")
+    worker.seed()
+    operator = {"X-Operator-Key": "synthetic-operator-test-key"}
+    with engine.begin() as conn:
+        worker.publish(conn, "operations", ImportedDocument(
+            "second.txt", "Second guide", "first", "OPS-998. Another test document.",
+        ), "1")
+
+    def get_hits(query, user="alice"):
+        result = client.post("/v1/search", headers=auth(user), json={"query": query})
+        assert result.status_code == 200
+        return result.json()["hits"]
+
+    target = get_hits("OPS-104")[0]
+    sibling = get_hits("OPS-998")[0]
+    catalog = client.get("/v1/admin/documents?source_id=operations", headers=operator)
+    assert {row["id"] for row in catalog.json()} == {target["document_id"], sibling["document_id"]}
+    assert client.get("/v1/admin/documents?source_id=operations", headers=auth("alice")).status_code == 401
+    path = "/v1/admin/documents/" + target["document_id"] + "/access"
+
+    def restrict(*principals):
+        return client.request("PUT", path, headers=operator, json={"restricted": True, "principals": principals})
+
+    assert restrict("agent", "alice").status_code == 200
+    assert get_hits("OPS-104")[0]["version_id"] == target["version_id"]
+    assert get_hits("OPS-104", "bob") == []
+    answer = client.post("/v1/answer", headers=auth("bob"), json={"query": "OPS-104"}).json()
+    assert answer["status"] == "insufficient_evidence" and not answer["citations"]
+    assert client.get(target["url"], headers=auth("alice")).status_code == 200
+    assert client.get(target["url"], headers=auth("bob")).status_code == 404
+    assert get_hits("OPS-998", "bob")[0]["version_id"] == sibling["version_id"]
+
+    for one_side in ("agent", "alice"):
+        assert restrict(one_side).status_code == 200
+        assert get_hits("OPS-104") == []
+        assert client.get(target["url"], headers=auth("alice")).status_code == 404
+
+    assert restrict("agent", "alice").status_code == 200
+    assert client.request("PUT", "/v1/admin/grants", headers=operator, json={
+        "subject": "alice", "source": "operations", "allowed": False,
+    }).status_code == 200
+    assert get_hits("OPS-104") == []
+    assert client.get(target["url"], headers=auth("alice")).status_code == 404
+
+
+def test_upload_group_migration_preserves_effective_permissions():
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import select
+
+    from hub.db import document_grants, documents, file_uploads, jobs, principals, sources, visible_documents
+
+    migration = import_module("migrations.versions.0005_group_uploads")
+    db = create_engine("sqlite://")
+    with db.begin() as conn:
+        metadata.create_all(conn)
+        file_uploads.drop(conn)
+        for principal in ("agent", "alice", "bob"):
+            conn.execute(principals.insert().values(id=principal, kind="agent" if principal == "agent" else "user"))
+        for index, restricted in ((1, False), (2, True)):
+            source = f"upload-old-{index}"
+            conn.execute(sources.insert().values(id=source, name=f"Test {index}.txt", kind="file"))
+            conn.execute(jobs.insert().values(id=source, status="published", attempts=1))
+            conn.execute(documents.insert().values(
+                id=f"doc-{index}", source_id=source, external_id=source, published_version=f"v{index}",
+                restricted=restricted,
+            ))
+        conn.execute(grants.insert(), [
+            {"source_id": "upload-old-1", "principal_id": "agent"},
+            {"source_id": "upload-old-1", "principal_id": "bob"},
+            {"source_id": "upload-old-2", "principal_id": "agent"},
+            {"source_id": "upload-old-2", "principal_id": "alice"},
+        ])
+        conn.execute(document_grants.insert(), [
+            {"document_id": "doc-2", "principal_id": "agent"},
+            {"document_id": "doc-2", "principal_id": "alice"},
+            {"document_id": "doc-2", "principal_id": "bob"},
+        ])
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+        assert list(conn.scalars(select(sources.c.id))) == ["uploads"]
+        assert {row["id"] for row in visible_documents(conn, ("agent", "bob"))} == {"doc-1"}
+        assert {row["id"] for row in visible_documents(conn, ("agent", "alice"))} == {"doc-2"}
+        assert set(conn.scalars(select(documents.c.published_version))) == {"v1", "v2"}
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.downgrade()
+        assert {row["id"] for row in visible_documents(conn, ("agent", "bob"))} == {"doc-1"}
+        assert {row["id"] for row in visible_documents(conn, ("agent", "alice"))} == {"doc-2"}
+    db.dispose()
+
+
+def test_real_login_cookie_csrf_and_operator_roles(scenario, monkeypatch):
+    from hub import auth as sessions_auth
+
+    client, _, _ = scenario
+    monkeypatch.setenv("RAG_DEMO_AUTH", "0")
+    monkeypatch.setenv("RAG_COOKIE_SECURE", "1")
+    monkeypatch.setenv("RERANKER", "rrf")
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    worker.seed()
+    sessions_auth.set_password("alice", "synthetic-alice-password")
+    sessions_auth.set_password("bob", "synthetic-bob-password")
+    sessions_auth.set_password("operator", "synthetic-operator-password", "platform_admin")
+
+    def login(user):
+        response = client.post("/v1/auth/login", json={"username": user, "password": f"synthetic-{user}-password"})
+        assert response.status_code == 200
+        cookie = response.headers["set-cookie"]
+        assert all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=lax"))
+        return {"Cookie": cookie.split(";", 1)[0], "X-CSRF-Token": response.json()["csrf_token"]}
+
+    assert client.get("/v1/sources", headers=auth("alice")).status_code == 401
+    assert client.get("/v1/admin/sources", headers={"X-Operator-Key": "synthetic-operator-test-key"}).status_code == 401
+    assert client.post("/v1/auth/login", json={"username": "absent", "password": "wrong"}).status_code == 401
+    alice, bob, operator = (login(user) for user in ("alice", "bob", "operator"))
+    assert client.get("/v1/auth/me", headers=alice).json()["user"] == "alice"
+    assert client.get("/v1/admin/sources", headers=alice).status_code == 403
+    assert client.get("/v1/admin/sources", headers=operator).status_code == 200
+    assert client.get("/v1/sources", headers=operator).json() == []
+    data = {"query": "OPS-208"}
+    assert client.post("/v1/answer", headers={"Cookie": alice["Cookie"]}, json=data).status_code == 403
+    reply = client.post("/v1/answer", headers=alice, json=data)
+    assert reply.json()["status"] == "ok"
+    url = reply.json()["citations"][0]["url"]
+    assert client.get(url, headers=bob).status_code == 404
+    assert client.get(url, headers=operator).status_code == 404
+    assert client.post("/v1/auth/logout", headers=alice).status_code == 204
+    assert client.get(url, headers=alice).status_code == 401
+
+
+def test_external_delegation_is_agent_bound_and_revoked_with_session(scenario, monkeypatch):
+    from hub import auth as sessions_auth
+    from hub.db import principals
+
+    client, engine, _ = scenario
+    monkeypatch.setenv("RAG_DEMO_AUTH", "0")
+    monkeypatch.setenv("RAG_DELEGATION_SECRET", "test-signing-secret-with-at-least-32-characters")
+    monkeypatch.setenv("RERANKER", "rrf")
+    sessions_auth.set_password("alice", "synthetic-alice-password")
+    with engine.begin() as conn:
+        for name in ("external-a", "external-b"):
+            conn.execute(principals.insert().values(id=name, kind="agent", token_hash=sessions_auth.digest(name)))
+            conn.execute(grants.insert().values(principal_id=name, source_id="internal"))
+    login = client.post("/v1/auth/login", json={"username": "alice", "password": "synthetic-alice-password"})
+    browser = {
+        "Cookie": login.headers["set-cookie"].split(";", 1)[0],
+        "X-CSRF-Token": login.json()["csrf_token"],
+    }
+    delegated = client.post("/v1/auth/delegation", headers=browser, json={"agent_id": "external-a"})
+    assert delegated.status_code == 200 and delegated.json()["expires_in"] <= 900
+    external = {"Authorization": f"Bearer {delegated.json()['access_token']}", "X-Agent-Key": "external-a"}
+    assert client.post("/v1/answer", headers=external, json={"query": "OPS-208"}).json()["status"] == "ok"
+    assert client.get("/v1/sources", headers={**external, "X-Agent-Key": "external-b"}).status_code == 401
+    assert client.post("/v1/auth/logout", headers=browser).status_code == 204
+    assert client.get("/v1/sources", headers=external).status_code == 401

@@ -1,11 +1,20 @@
 """Catalog, policy and audit tables shared by the API and worker."""
 
 import os
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import (
     JSON, Boolean, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, MetaData, String, Table,
     Text, UniqueConstraint, create_engine, false, func, select,
 )
+
+UPLOAD_SOURCE_ID = "uploads"
+UPLOAD_SOURCE_NAME = "Загруженные файлы"
+
+
+def upload_document_id(job_id):
+    return str(uuid5(NAMESPACE_URL, f"document/{job_id}/{job_id}"))
+
 
 metadata = MetaData()
 sources = Table(
@@ -18,6 +27,7 @@ documents = Table(
     Column("external_id", String, nullable=False),
     Column("published_version", String),
     Column("withdrawn", Boolean, nullable=False, server_default=false()),
+    Column("restricted", Boolean, nullable=False, server_default=false()),
     UniqueConstraint("source_id", "external_id"),
 )
 versions = Table(
@@ -35,10 +45,33 @@ principals = Table(
     "principals", metadata, Column("id", String, primary_key=True),
     Column("kind", String, nullable=False), Column("token_hash", String, unique=True),
 )
+accounts = Table(
+    "auth_accounts", metadata,
+    Column("principal_id", ForeignKey("principals.id", ondelete="CASCADE"), primary_key=True),
+    Column("password_hash", String, nullable=False),
+    Column("operator_role", String),
+)
+sessions = Table(
+    "auth_sessions", metadata,
+    Column("token_hash", String(64), primary_key=True),
+    Column("principal_id", ForeignKey("auth_accounts.principal_id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("expires_at", Integer, nullable=False, index=True),
+)
+login_limits = Table(
+    "auth_login_limits", metadata,
+    Column("key", String(64), primary_key=True),
+    Column("window", Integer, nullable=False),
+    Column("attempts", Integer, nullable=False),
+)
 grants = Table(
     "source_grants", metadata,
     Column("principal_id", ForeignKey("principals.id"), primary_key=True),
     Column("source_id", ForeignKey("sources.id"), primary_key=True),
+)
+document_grants = Table(
+    "document_grants", metadata,
+    Column("document_id", ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True),
+    Column("principal_id", ForeignKey("principals.id", ondelete="CASCADE"), primary_key=True),
 )
 audit = Table(
     "audit_events", metadata, Column("id", Integer, primary_key=True),
@@ -59,6 +92,13 @@ uploads = Table(
     Column("content", LargeBinary, nullable=False),
 )
 
+file_uploads = Table(
+    "file_uploads", metadata,
+    Column("job_id", ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True),
+    Column("document_id", String, unique=True, nullable=False),
+    Column("name", String, nullable=False),
+)
+
 mask_config = Table(
     "mask_config", metadata,
     Column("id", Integer, primary_key=True),
@@ -75,11 +115,18 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True, hide_parameters=True)
 
 
 def visible_documents(conn, identities):
-    statement = select(documents).where(documents.c.published_version.is_not(None))
+    if not identities:
+        return []
+    statement = select(documents).where(
+        documents.c.published_version.is_not(None), documents.c.withdrawn.is_(False),
+    )
     for identity in identities:
         statement = statement.where(
             documents.c.source_id.in_(
                 select(grants.c.source_id).where(grants.c.principal_id == identity)
-            )
+            ),
+            documents.c.restricted.is_(False) | documents.c.id.in_(
+                select(document_grants.c.document_id).where(document_grants.c.principal_id == identity)
+            ),
         )
     return conn.execute(statement).mappings().all()

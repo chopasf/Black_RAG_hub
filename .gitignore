@@ -9,3 +9,5 @@ web/dist/
 
 .local-certs/
 /compose.override.yaml
+
+.local-auth/

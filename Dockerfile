@@ -7,6 +7,8 @@ RUN pip install --no-cache-dir --no-deps --force-reinstall torchvision \
         --index-url https://download.pytorch.org/whl/cpu \
     && pip check \
     && python -c 'from sentence_transformers import SentenceTransformer, CrossEncoder; from docling.document_converter import DocumentConverter'
+COPY requirements-auth.txt .
+RUN pip install --no-cache-dir -r requirements-auth.txt
 COPY hub hub
 COPY migrations migrations
 COPY alembic.ini .

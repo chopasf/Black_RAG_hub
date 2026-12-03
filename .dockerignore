@@ -4,3 +4,6 @@
 model-cache
 **/__pycache__
 .pytest_cache
+sample
+
+.local-auth
