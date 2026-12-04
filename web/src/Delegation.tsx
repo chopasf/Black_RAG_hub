@@ -33,7 +33,7 @@ export default function Delegation({ csrfToken }: { csrfToken: string }) {
   return <article><details onToggle={(event) => {
     if (!event.currentTarget.open) { setToken(""); setNotice(""); }
   }}>
-    <summary>Токен для внешнего агента</summary>
+    <summary>Подключение внешнего приложения</summary>
     <p>Токен действует от имени текущего пользователя. Агент передаёт его вместе со своим API-ключом.</p>
     <form onSubmit={(event) => void issue(event)}>
       <label htmlFor="agent-id">ID агента</label>

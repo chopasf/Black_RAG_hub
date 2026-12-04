@@ -256,13 +256,62 @@ def search(body: Query, request: Request, key: str = Depends(agent_key), bearer:
         return SearchResult(request_id=request_id, hits=hits)
 
 
+def revoked_previous_citations(query, identities, details):
+    agent, user = identities
+    with engine.connect() as conn:
+        recheck_chat_access(conn, identities, details)
+        previous = conn.scalar(select(audit.c.details).where(
+            audit.c.operation == "answer", audit.c.status == "allow",
+            audit.c.agent == agent, audit.c.user_id == user,
+            audit.c.details["query"].as_string() == query,
+        ).order_by(audit.c.id.desc()).limit(1))
+        if not previous:
+            return False
+
+        cited = set(previous.get("citations", []))
+        cited_versions = {
+            hit["version_id"] for hit in previous.get("hits", [])
+            if hit.get("chunk_id") in cited and hit.get("version_id")
+        }
+        if not cited_versions:
+            return False
+        # Diagnose revocation only for versions already cited to this reader.
+        published = set(conn.scalars(select(documents.c.published_version).where(
+            documents.c.published_version.in_(cited_versions), documents.c.withdrawn.is_(False),
+        )))
+        if not published:
+            return False
+        visible = {doc["published_version"] for doc in visible_documents(conn, identities)}
+        return bool(published - visible)
+
+
 @app.post("/v1/answer", response_model=AnswerResult)
 def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
     with audited("answer", request, key, bearer) as (request_id, identities, details):
         query, hits = retrieve(body, identities, details)
         hits = active_hits(hits, identities, details)
         record_hits(details, hits)
-        if hits:
+        if not query:
+            reason = "empty_query_after_masking"
+            message = "После обработки в вопросе не осталось текста для поиска. Переформулируйте вопрос."
+        elif not details["policy"]["allowed_versions"]:
+            reason = "no_visible_documents"
+            message = (
+                "Для выбранного агента и вашей группы нет доступных опубликованных документов. "
+                "Выберите другого агента или уточните права у администратора."
+            )
+        elif not hits:
+            reason = "no_matching_fragments"
+            message = (
+                "В доступных документах не найдено подходящих фрагментов. "
+                "Попробуйте указать название документа, сервиса или точный номер задачи."
+            )
+        else:
+            reason = "unconfirmed_answer"
+            message = (
+                "В доступных документах не удалось подтвердить ответ цитатами. "
+                "Попробуйте уточнить вопрос."
+            )
             require_current_mask_rules(details)
             started = time.monotonic()
             try:
@@ -283,16 +332,26 @@ def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer:
             if cited and all(item in by_id for item in cited) and completion.answer.strip():
                 cleaned = mask(completion.answer, details["masking"], "answer").strip()
                 still_allowed = active_hits(hits, identities, details)
-                if cleaned and len(still_allowed) == len(hits):
+                if len(still_allowed) != len(hits):
+                    reason = "context_changed"
+                    message = "Доступность документов изменилась во время запроса. Повторите вопрос."
+                elif cleaned:
                     details["citations"] = cited
                     return AnswerResult(
                         request_id=request_id, status="ok", answer=cleaned,
                         citations=[by_id[item] for item in cited], provider=usage["model"],
                     )
+        if query and reason != "context_changed" and revoked_previous_citations(query, identities, details):
+            reason = "previous_citation_access_revoked"
+            message = (
+                "Недостаточно прав на материалы, использованные в предыдущем ответе на этот вопрос. "
+                "Выберите другого агента или уточните права у администратора."
+            )
         details["outcome"] = "insufficient_evidence"
+        details["outcome_reason"] = reason
         return AnswerResult(
             request_id=request_id, status="insufficient_evidence",
-            answer="Недостаточно подтверждений в доступных документах.", citations=[],
+            answer=message, citations=[],
             provider=details.get("model"),
         )
 

@@ -156,12 +156,27 @@ def test_file_answer_citation_and_live_revocation(scenario):
     assert client.get(url, headers=auth("bob")).status_code == 404
     assert client.get(url, headers=auth("fake")).status_code == 401
     assert [item["id"] for item in client.get("/v1/sources", headers=auth("bob")).json()] == ["operations"]
-    assert client.post("/v1/answer", headers=auth("bob"), json={"query": "OPS-208"}).json()["status"] == "insufficient_evidence"
+    hidden = client.post("/v1/answer", headers=auth("bob"), json={"query": "OPS-208"}).json()
+    absent = client.post("/v1/answer", headers=auth("bob"), json={"query": "OPS-999999"}).json()
+    assert hidden["status"] == absent["status"] == "insufficient_evidence"
+    assert hidden["answer"] == absent["answer"] and "не найдено подходящих фрагментов" in hidden["answer"]
+    assert hidden["citations"] == absent["citations"] == []
+
+    with engine.begin() as conn:
+        conn.execute(grants.delete().where(grants.c.principal_id == default_group_id("bob")))
+    no_access = client.post("/v1/answer", headers=auth("bob"), json={"query": "OPS-208"}).json()
+    assert no_access["status"] == "insufficient_evidence"
+    assert "нет доступных опубликованных документов" in no_access["answer"]
 
     with engine.begin() as conn:
         conn.execute(grants.delete().where(grants.c.principal_id == "agent", grants.c.source_id == "internal"))
         assert "synthetic_key_demo_only_2026" not in repr(conn.execute(audit.select()).all())
     assert client.get(url, headers=auth("alice")).status_code == 404
+    revoked = client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-208"}).json()
+    assert revoked["status"] == "insufficient_evidence"
+    assert "Недостаточно прав" in revoked["answer"] and revoked["citations"] == []
+    unrelated = client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-999999"}).json()
+    assert "не найдено подходящих фрагментов" in unrelated["answer"]
 
 
 def test_invalid_citation_and_provider_error(scenario, monkeypatch):
@@ -171,6 +186,7 @@ def test_invalid_citation_and_provider_error(scenario, monkeypatch):
     ))
     response = client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-104"})
     assert response.json()["status"] == "insufficient_evidence"
+    assert "не удалось подтвердить ответ цитатами" in response.json()["answer"]
 
     def failure(*_):
         raise RuntimeError("sensitive provider response")
@@ -731,7 +747,7 @@ def test_external_delegation_is_agent_bound_and_revoked_with_session(scenario, m
         "X-CSRF-Token": login.json()["csrf_token"],
     }
     delegated = client.post("/v1/auth/delegation", headers=browser, json={"agent_id": "external-a"})
-    assert delegated.status_code == 200 and delegated.json()["expires_in"] <= 900
+    assert delegated.status_code == 200 and delegated.json()["expires_in"] == 3600
     external = {"Authorization": f"Bearer {delegated.json()['access_token']}", "X-Agent-Key": "external-a"}
     assert client.post("/v1/answer", headers=external, json={"query": "OPS-208"}).json()["status"] == "ok"
     assert client.get("/v1/sources", headers={**external, "X-Agent-Key": "external-b"}).status_code == 401

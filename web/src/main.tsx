@@ -38,6 +38,16 @@ async function request<T>(path: string, demoUser: User | null, csrf: string | nu
   return response.json();
 }
 
+const answerErrors: Record<string, string> = {
+  provider_error: "Сервис генерации не смог подготовить ответ. Попробуйте позже.",
+  login_required: "Сеанс завершён. Войдите снова и повторите вопрос.",
+  invalid_credentials: "Не удалось подтвердить доступ. Войдите снова и проверьте выбранного агента.",
+  invalid_csrf_token: "Не удалось подтвердить сеанс. Обновите страницу и повторите вопрос.",
+  policy_or_masking_unavailable: "Не удалось проверить доступ или обработать данные. Попробуйте позже.",
+  retrieval_unavailable: "Поиск по базе знаний сейчас недоступен. Попробуйте позже.",
+  mask_rules_changed_retry: "Правила маскирования изменились во время запроса. Повторите вопрос.",
+};
+
 function FeedbackForm({ send }: { send: (helpful: boolean, comment: string) => Promise<unknown> }) {
   const [rating, setRating] = useState<boolean>();
   const [comment, setComment] = useState("");
@@ -260,7 +270,9 @@ function App() {
           setDocument(undefined);
           setAgentError("Агент больше недоступен. Выберите другого.");
         } else {
-          setError(message);
+          setError(path === "/v1/answer"
+            ? answerErrors[message] ?? "Не удалось получить ответ. Попробуйте ещё раз."
+            : `Ошибка запроса · ${message}`);
         }
       }
     } finally {
@@ -310,8 +322,8 @@ function App() {
       {signedIn && (view === "monitoring" && canMonitor ? <Suspense fallback={<p role="status">Загрузка…</p>}>
         <Monitoring browserSession={Boolean(session?.user)} />
       </Suspense> : view === "admin" && canAdmin ? <Suspense fallback={<p role="status">Загрузка…</p>}>
-        {session?.user && session.csrf_token && <section><Delegation csrfToken={session.csrf_token} /></section>}
         {(session?.operator_role || demoUser) && <Admin csrfToken={session?.csrf_token ?? null} />}
+        {session?.user && session.csrf_token && <section><Delegation csrfToken={session.csrf_token} /></section>}
       </Suspense> : <div className="layout">
         <aside>
           {session?.user ? <div><p>Пользователь: <strong>{session.username ?? session.user}</strong></p>
@@ -343,10 +355,11 @@ function App() {
             <button disabled={busy || !query.trim() || Boolean(agentId && !agentIds.includes(agentId))}>Получить ответ</button>
           </form>
           {busy && <p role="status">Выполняется запрос…</p>}
-          {error && <p role="alert">Ошибка запроса · {error}</p>}
+          {error && <p role="alert">{error}</p>}
           {answer && (
             <article>
-              <h2>Ответ{answer.provider ? ` · ${answer.provider}` : ""}</h2>
+              <h2>{answer.status === "ok" ? "Ответ" : "Ответ не найден"}
+                {answer.provider ? ` · ${answer.provider}` : ""}</h2>
               <p className="excerpt">{answer.answer}</p>
               <small>Запрос {answer.request_id}</small>
               {answer.citations.length > 0 && <h3>Цитаты</h3>}

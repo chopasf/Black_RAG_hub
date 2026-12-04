@@ -26,7 +26,7 @@ from hub.db import (
 router = APIRouter(prefix="/v1/auth", tags=["Authentication"])
 COOKIE = "rag_session"
 SESSION_SECONDS = 8 * 60 * 60
-DELEGATION_SECONDS = 15 * 60
+DELEGATION_SECONDS = 60 * 60
 OPERATOR_ROLES = {"platform_admin", "security", "knowledge_owner"}
 DEMO_AGENT_KEY = "demo-agent-local"
 INTERNAL_AGENT = "agent"
