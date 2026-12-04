@@ -80,7 +80,7 @@ def generate_openrouter(question, hits):
     try:
         response = httpx.post(
             OPENROUTER_URL, json=payload, headers={"Authorization": f"Bearer {key}"},
-            timeout=httpx.Timeout(30, connect=5), follow_redirects=False,
+            timeout=httpx.Timeout(30, connect=25), follow_redirects=False,
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as error:

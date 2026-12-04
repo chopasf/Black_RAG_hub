@@ -1,6 +1,7 @@
 """Hybrid retrieval with policy filters on both Qdrant branches."""
 
 import os
+from itertools import batched
 from functools import cached_property, lru_cache
 
 from qdrant_client import QdrantClient, models
@@ -40,6 +41,16 @@ class SearchIndex:
             models.PointStruct(id=row["id"], vector={"dense": vector.tolist()}, payload=dict(row))
             for row, vector in zip(rows, vectors, strict=True)
         ], wait=True)
+
+    def restore(self, rows):
+        for batch in batched(rows, 256):
+            present = self.client.retrieve(
+                COLLECTION, [row["id"] for row in batch], with_payload=False, with_vectors=False,
+            )
+            existing = {str(point.id) for point in present}
+            missing = [row for row in batch if row["id"] not in existing]
+            if missing:
+                self.put(missing)
 
     def remove_versions(self, version_ids):
         if version_ids:

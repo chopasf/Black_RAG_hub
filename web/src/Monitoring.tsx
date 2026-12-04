@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { useEffect, useState, type FormEvent } from "react";
 import { Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
@@ -266,7 +267,7 @@ export default function Monitoring({ browserSession }: { browserSession: boolean
         {log && (log.items.length > 0 ? <>
           <div className="scroll"><table className="audit-table">
             <thead><tr><th>Время</th><th>Операция</th><th>Агент / пользователь</th><th>Статус</th><th>Задержка</th><th>Детали</th></tr></thead>
-            <tbody>{log.items.map((row) => <tr key={row.id}>
+            <tbody>{log.items.map((row) => <Fragment key={row.id}><tr>
               <td><time dateTime={row.time}>{new Date(row.time).toLocaleString("ru-RU")}</time></td>
               <td>{operationNames[row.operation] ?? row.operation}</td>
               <td>{row.agent ?? "—"} / {row.user_id ?? "—"}</td>
@@ -274,9 +275,12 @@ export default function Monitoring({ browserSession }: { browserSession: boolean
               <td>{milliseconds(row.duration_ms)}</td>
               <td><button className="secondary-button" type="button" aria-expanded={selected === row.id}
                 onClick={() => setSelected(selected === row.id ? undefined : row.id)}>{selected === row.id ? "Скрыть" : "Открыть"}</button></td>
-            </tr>)}</tbody>
+            </tr>
+            {selected === row.id && <tr className="audit-details-row">
+              <td colSpan={6}><EventDetails event={row} /></td>
+            </tr>}
+            </Fragment>)}</tbody>
           </table></div>
-          {log.items.map((row) => row.id === selected && <EventDetails key={row.id} event={row} />)}
         </> : <p className="metric-empty">Записей по этим фильтрам нет</p>)}
         {log && log.total > 0 && <div className="audit-pagination">
           <button className="secondary-button" type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>Назад</button>

@@ -1,12 +1,13 @@
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { groupSources, type Source } from "./sourceGroups";
 import "./style.css";
 
+const Delegation = lazy(() => import("./Delegation"));
 const Admin = lazy(() => import("./Admin"));
 const Monitoring = lazy(() => import("./Monitoring"));
 
 type User = "alice" | "bob";
-type Source = { id: string; name: string; kind: string };
 type Citation = { chunk_id: string; url: string; locator: string; text: string };
 type Answer = { request_id: string; status: string; answer: string; provider: string | null; citations: Citation[] };
 type Document = { title: string; fragments: { chunk_id: string; text: string; line: number }[] };
@@ -14,15 +15,17 @@ type Document = { title: string; fragments: { chunk_id: string; text: string; li
 type Session = {
   demo: boolean;
   user: string | null;
+  username?: string | null;
   operator_role: string | null;
   group_name: string | null;
   csrf_token: string | null;
 };
 
-async function request<T>(path: string, demoUser: User | null, csrf: string | null, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, demoUser: User | null, csrf: string | null, init: RequestInit = {}, agentId?: string): Promise<T> {
   const response = await fetch(path, {
     ...init,
     headers: {
+      ...(agentId ? { "X-Chat-Agent": agentId } : {}),
       ...(demoUser ? { "X-Agent-Key": "demo-agent-local", Authorization: `Bearer demo-${demoUser}-local` } : {}),
       ...(csrf ? { "X-CSRF-Token": csrf } : {}),
       "Content-Type": "application/json",
@@ -33,50 +36,6 @@ async function request<T>(path: string, demoUser: User | null, csrf: string | nu
     throw new Error(data?.detail?.status ?? `HTTP ${response.status}`);
   }
   return response.json();
-}
-
-function Delegation({ csrfToken }: { csrfToken: string }) {
-  const [token, setToken] = useState("");
-  const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  async function issue(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    setToken("");
-    setNotice("");
-    setBusy(true);
-    try {
-      const response = await fetch("/v1/auth/delegation", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-        body: JSON.stringify({ agent_id: data.get("agent-id") }),
-      });
-      if (response.status === 404) throw new Error("Агент с таким ID недоступен.");
-      if (response.status === 503) throw new Error("Выдача токенов не настроена.");
-      if (!response.ok) throw new Error("Не удалось выдать токен.");
-      const result = await response.json() as { access_token: string; expires_in: number };
-      setToken(result.access_token);
-      setNotice(`Срок действия: ${Math.ceil(result.expires_in / 60)} мин.`);
-    } catch (failure) {
-      setNotice(failure instanceof Error ? failure.message : "Ошибка выдачи токена.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return <details onToggle={(event) => {
-    if (!event.currentTarget.open) { setToken(""); setNotice(""); }
-  }}>
-    <summary>Токен для внешнего агента</summary>
-    <form onSubmit={(event) => void issue(event)}>
-      <label htmlFor="agent-id">ID агента</label>
-      <input id="agent-id" name="agent-id" maxLength={128} required disabled={busy} />
-      <button disabled={busy}>Выдать токен</button>
-    </form>
-    {notice && <p role="status">{notice}</p>}
-    {token && <textarea aria-label="Токен пользователя" readOnly value={token} />}
-  </details>;
 }
 
 function FeedbackForm({ send }: { send: (helpful: boolean, comment: string) => Promise<unknown> }) {
@@ -136,6 +95,9 @@ function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [user, setUser] = useState<User>("alice");
   const [query, setQuery] = useState("Что сказано в OPS-208 о резервном узле Orion?");
+  const [agentIds, setAgentIds] = useState<string[]>([]);
+  const [agentId, setAgentId] = useState("");
+  const [agentError, setAgentError] = useState("");
   const [sources, setSources] = useState<Source[]>([]);
   const [sourceError, setSourceError] = useState("");
   const [answer, setAnswer] = useState<Answer>();
@@ -146,7 +108,7 @@ function App() {
 
   const demoUser = session?.demo && !session.user && !loginScreen ? user : null;
   const signedIn = Boolean(session?.user || demoUser);
-  const canAdmin = Boolean(session?.operator_role || demoUser);
+  const canAdmin = Boolean(session?.user || demoUser);
   const canMonitor = Boolean(demoUser || session?.operator_role === "platform_admin" || session?.operator_role === "security");
 
   useEffect(() => {
@@ -169,15 +131,40 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!signedIn) return;
+    if (!session?.user || view !== "chat") return;
     const controller = new AbortController();
-    request<Source[]>("/v1/sources", demoUser, null, { signal: controller.signal })
-      .then(setSources)
+    request<string[]>("/v1/auth/chat-agents", null, null, { signal: controller.signal })
+      .then((ids) => {
+        if (!controller.signal.aborted) setAgentIds(ids);
+      })
       .catch(() => {
-        if (!controller.signal.aborted) setSourceError("Каталог пока недоступен.");
+        if (!controller.signal.aborted) setAgentError("Не удалось загрузить список внешних агентов.");
       });
     return () => controller.abort();
-  }, [demoUser, session?.user, signedIn]);
+  }, [session?.user, view]);
+
+  useEffect(() => {
+    if (!signedIn || view !== "chat") return;
+    const controller = new AbortController();
+    setSourceError("");
+    request<Source[]>("/v1/sources", demoUser, null, { signal: controller.signal }, agentId)
+      .then((result) => {
+        if (!controller.signal.aborted) setSources(result);
+      })
+      .catch((failure) => {
+        if (controller.signal.aborted) return;
+        setSources([]);
+        if (failure instanceof Error && failure.message === "chat_agent_unavailable") {
+          setAgentIds((ids) => ids.filter((id) => id !== agentId));
+          setAnswer(undefined);
+          setDocument(undefined);
+          setAgentError("Агент больше недоступен. Выберите другого.");
+        } else {
+          setSourceError("Каталог пока недоступен.");
+        }
+      });
+    return () => controller.abort();
+  }, [agentId, demoUser, session?.user, signedIn, view]);
 
   function switchUser(next: User) {
     if (user === next) return;
@@ -191,14 +178,21 @@ function App() {
     setBusy(false);
   }
 
-  function clearChat() {
+  function selectAgent(id: string) {
     pending.current?.abort();
+    setAgentId(id);
+    setAgentError("");
     setSources([]);
     setSourceError("");
     setAnswer(undefined);
     setDocument(undefined);
     setError("");
     setBusy(false);
+  }
+
+  function clearChat() {
+    selectAgent("");
+    setAgentIds([]);
     setView("chat");
   }
 
@@ -254,10 +248,21 @@ function App() {
     setError("");
     setBusy(true);
     try {
-      const result = await request<T>(path, demoUser, session?.csrf_token ?? null, { ...init, signal: controller.signal });
+      const result = await request<T>(path, demoUser, session?.csrf_token ?? null, { ...init, signal: controller.signal }, agentId);
       if (!controller.signal.aborted) apply(result);
     } catch (failure) {
-      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Ошибка запроса");
+      if (!controller.signal.aborted) {
+        const message = failure instanceof Error ? failure.message : "Ошибка запроса";
+        if (agentId && message === "chat_agent_unavailable") {
+          setAgentIds((ids) => ids.filter((id) => id !== agentId));
+          setSources([]);
+          setAnswer(undefined);
+          setDocument(undefined);
+          setAgentError("Агент больше недоступен. Выберите другого.");
+        } else {
+          setError(message);
+        }
+      }
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -265,6 +270,7 @@ function App() {
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (agentId && !agentIds.includes(agentId)) return;
     setAnswer(undefined);
     setDocument(undefined);
     void run("/v1/answer", setAnswer, { method: "POST", body: JSON.stringify({ query }) });
@@ -304,27 +310,37 @@ function App() {
       {signedIn && (view === "monitoring" && canMonitor ? <Suspense fallback={<p role="status">Загрузка…</p>}>
         <Monitoring browserSession={Boolean(session?.user)} />
       </Suspense> : view === "admin" && canAdmin ? <Suspense fallback={<p role="status">Загрузка…</p>}>
-        <Admin csrfToken={session?.csrf_token ?? null} />
+        {session?.user && session.csrf_token && <section><Delegation csrfToken={session.csrf_token} /></section>}
+        {(session?.operator_role || demoUser) && <Admin csrfToken={session?.csrf_token ?? null} />}
       </Suspense> : <div className="layout">
         <aside>
-          {session?.user ? <div><p>Пользователь: <strong>{session.user}</strong></p>
+          {session?.user ? <div><p>Пользователь: <strong>{session.username ?? session.user}</strong></p>
             <p>Группа: <strong>{session.group_name ?? "Без группы"}</strong></p></div> : <>
             <label htmlFor="identity">Демо-аккаунт</label>
             <select id="identity" value={user} onChange={(event) => switchUser(event.target.value as User)}>
               <option value="alice">Алиса</option><option value="bob">Боб</option>
             </select>
           </>}
+          <label htmlFor="chat-agent">Агент</label>
+          <select id="chat-agent" value={agentId} onChange={(event) => selectAgent(event.target.value)}>
+            <option value="">Встроенный агент</option>
+            {agentId && !agentIds.includes(agentId) && <option value={agentId} disabled>{agentId} (недоступен)</option>}
+            {agentIds.map((id) => <option key={id} value={id}>{id}</option>)}
+          </select>
+          {agentError && <p role="status">{agentError}</p>}
           <h2>Доступные источники</h2>
           {sourceError && <p role="status">{sourceError}</p>}
           {!sourceError && !sources.length && <p>Пока нет опубликованных источников.</p>}
-          <ul>{sources.map((source) => <li key={source.id}>{source.name}</li>)}</ul>
-          {session?.user && session.csrf_token && <Delegation csrfToken={session.csrf_token} />}
+          {groupSources(sources).map((group) => <div key={group.id} className="source-list-group">
+            <h3>{group.label}</h3>
+            <ul>{group.sources.map((source) => <li key={source.id}>{source.name}</li>)}</ul>
+          </div>)}
         </aside>
         <section>
           <form onSubmit={submit}>
             <label htmlFor="question">Вопрос по базе знаний</label>
             <textarea id="question" value={query} onChange={(event) => setQuery(event.target.value)} maxLength={4000} required />
-            <button disabled={busy || !query.trim()}>Получить ответ</button>
+            <button disabled={busy || !query.trim() || Boolean(agentId && !agentIds.includes(agentId))}>Получить ответ</button>
           </form>
           {busy && <p role="status">Выполняется запрос…</p>}
           {error && <p role="alert">Ошибка запроса · {error}</p>}
@@ -343,7 +359,7 @@ function App() {
               <FeedbackForm key={answer.request_id} send={(helpful, comment) =>
                 request(`/v1/answers/${answer.request_id}/feedback`, demoUser, session?.csrf_token ?? null, {
                   method: "PUT", body: JSON.stringify({ helpful, comment }),
-                })} />
+                }, agentId)} />
             </article>
           )}
           {document && <article><h2>{document.title}</h2>

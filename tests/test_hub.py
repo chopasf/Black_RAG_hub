@@ -6,7 +6,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from qdrant_client import QdrantClient, models
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.pool import StaticPool
 
 from hub import admin, api, worker
@@ -406,6 +406,32 @@ def test_upload_runs_through_queue_masking_and_acl(scenario, monkeypatch):
     updated = client.post("/v1/answer", headers=auth("alice"), json=query).json()
     assert "[GUIDE]" in updated["answer"]
     assert updated["citations"][0]["version_id"] != reply["citations"][0]["version_id"]
+    assert client.request("DELETE", "/v1/admin/uploads", headers=auth("alice")).status_code == 401
+    assert client.request("DELETE", f"/v1/admin/uploads/{job_id}", headers=headers).json() == {"deleted": 1}
+    assert client.get(updated["citations"][0]["url"], headers=auth("alice")).status_code == 404
+    assert not client.post("/v1/search", headers=auth("alice"), json=query).json()["hits"]
+    assert [row["job_id"] for row in client.get("/v1/admin/uploads", headers=headers).json()] == [second["job_id"]]
+
+    assert client.request("PUT", f"/v1/admin/documents/{second['document_id']}/access", headers=headers, json={
+        "restricted": True, "principals": ["agent", default_group_id("alice")],
+    }).status_code == 200
+    second_query = {"query": "UPL-765"}
+    second_hit = client.post("/v1/search", headers=auth("alice"), json=second_query).json()["hits"][0]
+    pending = client.post("/v1/admin/uploads", headers=headers, content=b"UPL-766 pending.").json()
+    assert client.request("DELETE", "/v1/admin/uploads", headers=headers).json() == {"deleted": 2}
+    assert client.request("DELETE", "/v1/admin/uploads", headers=headers).json() == {"deleted": 0}
+    assert client.get("/v1/admin/uploads", headers=headers).json() == []
+    assert client.get("/v1/admin/catalog?source_id=uploads", headers=headers).json() == []
+    assert client.get(second_hit["url"], headers=auth("alice")).status_code == 404
+    assert client.post("/v1/answer", headers=auth("alice"), json=second_query).json()["status"] == "insufficient_evidence"
+    assert not worker.run_job({job_id, second["job_id"], pending["job_id"]})
+    while worker.cleanup_retired_index():
+        pass
+    assert all(point["version_id"] not in (updated["citations"][0]["version_id"], second_hit["version_id"])
+               for point in store.indexed)
+    with engine.connect() as conn:
+        assert conn.execute(uploads.select()).first() is None
+    assert client.post("/v1/answer", headers=auth("alice"), json={"query": "OPS-104"}).json()["status"] == "ok"
 
 
 def test_saved_mask_rule_changes_delivery_and_reindexes(scenario, monkeypatch):
@@ -724,6 +750,36 @@ def test_group_admin_creates_users_and_live_access_follows_membership(scenario, 
     url = reply["citations"][0]["url"]
     assert client.get(url, headers=reader).status_code == 200
     assert client.request("DELETE", f"/v1/admin/groups/{broad_group}", headers=operator).status_code == 409
+    group_path = f"/v1/admin/groups/{broad_group}"
+    assert client.request("PUT", group_path, headers=security, json={"name": "Forbidden"}).status_code == 403
+    assert client.request("PUT", group_path, headers=operator, json={"name": "No access"}).status_code == 409
+    renamed = client.request("PUT", group_path, headers=operator, json={"name": "Operations renamed"})
+    assert renamed.json() == {"id": broad_group, "name": "Operations renamed"}
+    assert client.get("/v1/auth/me", headers=reader).json()["group_name"] == "Operations renamed"
+    assert client.get(url, headers=reader).status_code == 200
+
+    user_path = "/v1/admin/users/new-reader"
+    assert client.request("PUT", user_path, headers=security, json={"username": "blocked"}).status_code == 403
+    assert client.request("PUT", user_path, headers=operator, json={"username": "operator"}).status_code == 409
+    result = client.request("PUT", user_path, headers=operator, json={"username": "renamed-reader"})
+    assert result.json()["id"] == "new-reader"
+    assert client.get("/v1/auth/me", headers=reader).json()["username"] == "renamed-reader"
+    assert client.post("/v1/auth/login", json={"username": "new-reader", "password": password}).status_code == 401
+    renamed_session = login("renamed-reader", password)
+    assert client.get(url, headers=renamed_session).status_code == 200
+    replacement = "synthetic-reset-reader-password"
+    reset = client.request("PUT", user_path, headers=operator, json={"password": replacement})
+    assert reset.status_code == 200 and replacement not in reset.text
+    assert client.get(url, headers=reader).status_code == 401
+    assert client.get(url, headers=renamed_session).status_code == 401
+    assert client.post("/v1/auth/login", json={"username": "renamed-reader", "password": password}).status_code == 401
+    reader = login("renamed-reader", replacement)
+    assert client.get(url, headers=reader).status_code == 200
+    account = next(row for row in client.get("/v1/admin/users", headers=operator).json() if row["id"] == "new-reader")
+    assert account["username"] == "renamed-reader" and account["group_id"] == broad_group and account["role"] == "user"
+    assert replacement not in client.get("/v1/admin/audit", headers=operator).text
+    reused = client.post("/v1/admin/users", headers=operator, json={**body, "group_id": empty_group})
+    assert reused.status_code == 201 and reused.json()["id"] != "new-reader"
     assert client.request("PUT", "/v1/admin/users/new-reader/group", headers=operator, json={
         "group_id": empty_group,
     }).status_code == 200
@@ -774,3 +830,464 @@ def test_monitoring_aggregates_authorized_audit_and_owned_feedback(scenario, mon
     assert item["feedback"] == {"helpful": True, "comment": "Review: [EMAIL]"}
     assert "mail@example.invalid" not in repr(item)
     assert client.get(f"{base}/events?start=2025-01-01&end=2025-01-02", headers=operator).json()["total"] == 0
+
+
+def test_github_documents_custom_paths():
+    from hub.connectors import github_documents
+
+    tree = {"truncated": False, "tree": [
+        {"path": "README.md", "mode": "100644", "type": "blob", "sha": "a" * 40},
+        {"path": "docs/guide.md", "mode": "100644", "type": "blob", "sha": "b" * 40},
+        {"path": "wiki/page.md", "mode": "100644", "type": "blob", "sha": "c" * 40},
+    ]}
+    files = {"README.md": "# R", "docs/guide.md": "# G", "wiki/page.md": "# W"}
+
+    def transport(request):
+        if request.url.path.endswith("/repos/synthetic/atlas"):
+            return httpx.Response(200, json={"default_branch": "main"})
+        if "/commits/" in request.url.path:
+            return httpx.Response(200, json={"sha": "0" * 40})
+        if "/git/trees/" in request.url.path:
+            return httpx.Response(200, json=tree)
+        path = request.url.path.split("/contents/")[1]
+        return httpx.Response(200, text=files[path])
+
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        default = github_documents(client, "synthetic/atlas", "main", "")
+        assert [doc.title for doc in default] == ["README.md", "docs/guide.md"]
+        custom = github_documents(client, "synthetic/atlas", "main", "", ["wiki/"])
+        assert [doc.title for doc in custom] == ["README.md", "wiki/page.md"]
+
+
+def test_github_uses_default_only_when_ref_is_empty():
+    from hub.connectors import github_documents
+
+    tree = {"truncated": False, "tree": [
+        {"path": "README.md", "mode": "100644", "type": "blob", "sha": "a" * 40},
+    ]}
+
+    def transport(request):
+        if request.url.path.endswith("/repos/synthetic/atlas"):
+            return httpx.Response(200, json={"default_branch": "master"})
+        if "/commits/main" in request.url.path:
+            return httpx.Response(422, json={"message": "No commit found for the ref main"})
+        if "/commits/master" in request.url.path:
+            return httpx.Response(200, json={"sha": "b" * 40})
+        if "/git/trees/" in request.url.path:
+            return httpx.Response(200, json=tree)
+        return httpx.Response(200, text="# R")
+
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            github_documents(client, "synthetic/atlas", "main", "")
+        empty = github_documents(client, "synthetic/atlas", "", "")
+        assert [doc.title for doc in empty] == ["README.md"]
+
+
+def test_google_folder_walks_children():
+    from hub.connectors import google_folder_documents
+
+    pages = {
+        "root": [
+            {"id": "doc-1", "name": "Памятка", "mimeType": "application/vnd.google-apps.document",
+             "version": "1", "trashed": False},
+            {"id": "sub", "name": "Sub", "mimeType": "application/vnd.google-apps.folder",
+             "version": "1", "trashed": False},
+        ],
+        "sub": [
+            {"id": "doc-2", "name": "Sub doc", "mimeType": "application/vnd.google-apps.document",
+             "version": "1", "trashed": False},
+            {"id": "pdf-1", "name": "Workloads _ Kubernetes.pdf", "mimeType": "application/pdf",
+             "version": "2", "trashed": False},
+        ],
+    }
+    versions = {"doc-1": "1", "doc-2": "1", "pdf-1": "2"}
+
+    class Request:
+        def __init__(self, result):
+            self._result = result
+
+        def execute(self):
+            return self._result
+
+    class Files:
+        def list(self, **kwargs):
+            folder = kwargs["q"].split("'")[1]
+            if folder == "root" and not kwargs.get("pageToken"):
+                return Request({"files": pages["root"][:1], "nextPageToken": "next"})
+            if folder == "root":
+                return Request({"files": pages["root"][1:]})
+            return Request({"files": pages.get(folder, [])})
+
+        def get(self, fileId, **_kwargs):
+            return Request({
+                "id": fileId, "name": fileId, "version": versions.get(fileId, "1"), "trashed": False,
+                "mimeType": "application/vnd.google-apps.folder" if fileId == "root" else "application/vnd.google-apps.document", "webViewLink": f"https://docs.google.com/{fileId}",
+            })
+
+        def export(self, fileId, **kwargs):
+            assert kwargs["mimeType"] == "text/html"
+            return Request(b"<html><body>ok</body></html>")
+
+        def get_media(self, fileId, **_kwargs):
+            return Request(b"%PDF-1.7 fake kubernetes pdf")
+
+    class Service:
+        def files(self):
+            return Files()
+
+    records = google_folder_documents(Service(), "root")
+    assert [doc.external_id for doc in records] == ["doc-1", "doc-2", "pdf-1"]
+    assert [doc.format for doc in records] == ["html", "html", "pdf"]
+    assert records[1].revision == "1" and records[2].revision == "2"
+    assert records[2].body == b"%PDF-1.7 fake kubernetes pdf"
+
+
+def test_managed_connector_preserves_policy_and_withdraws_only_after_complete_sync(scenario, monkeypatch):
+    from cryptography.fernet import Fernet
+    from hub.connectors import ImportedDocument
+    from hub.db import source_connections
+
+    client, engine, index = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    monkeypatch.setenv("CONNECTOR_SECRET_KEY", Fernet.generate_key().decode())
+    worker.seed()
+    headers = {"X-Operator-Key": "synthetic-operator-test-key"}
+    secret = "synthetic-connector-token"
+    records = [ImportedDocument("docs/guide.txt", "Guide", "first", "OPS-987. Sample runbook.")]
+    monkeypatch.setattr(admin, "test_connection", lambda *_: {"documents": len(records)})
+
+    def fetch(connector, config, credential):
+        assert connector == "github" and config["repository"] == "synthetic/atlas"
+        assert credential == secret
+        return records
+
+    monkeypatch.setattr(worker, "connection_documents", fetch)
+    payload = {"name": "Managed docs", "connector": "github", "repository": "synthetic/atlas", "credential": secret}
+    assert client.post("/v1/admin/sources", headers=auth("alice"), json=payload).status_code == 401
+    created = client.post("/v1/admin/sources", headers=headers, json=payload)
+    assert created.status_code == 201
+    source = created.json()["source_id"]
+    assert secret not in client.get("/v1/admin/sources", headers=headers).text
+    with engine.connect() as conn:
+        assert secret.encode() not in conn.scalar(source_connections.select().with_only_columns(source_connections.c.secret))
+    assert client.post(f"/v1/admin/sources/{source}/test", headers=headers).json() == {"documents": 1}
+    assert worker.run_job({source})
+    query = {"query": "OPS-987"}
+    assert not client.post("/v1/search", headers=auth("alice"), json=query).json()["hits"]
+    for subject in ("agent", default_group_id("alice")):
+        assert client.request("PUT", "/v1/admin/grants", headers=headers, json={
+            "subject": subject, "source": source, "allowed": True,
+        }).status_code == 200
+    hit = client.post("/v1/search", headers=auth("alice"), json=query).json()["hits"][0]
+    assert client.get(hit["url"], headers=auth("bob")).status_code == 404
+
+    def fail(*_):
+        raise ValueError("partial_listing")
+
+    monkeypatch.setattr(worker, "connection_documents", fail)
+    assert client.post(f"/v1/admin/sources/{source}/sync", headers=headers).status_code == 202
+    assert worker.run_job({source})
+    assert client.get(hit["url"], headers=auth("alice")).status_code == 200
+
+    records.clear()
+    monkeypatch.setattr(worker, "connection_documents", fetch)
+    assert worker.run_job({source})
+    assert client.get(hit["url"], headers=auth("alice")).status_code == 404
+    assert client.request("DELETE", f"/v1/admin/sources/{source}", headers=headers).status_code == 200
+    assert client.post(f"/v1/admin/sources/{source}/sync", headers=headers).status_code == 404
+    assert client.request("DELETE", "/v1/admin/sources/operations", headers=headers).status_code == 404
+
+    url = f"/v1/admin/sources/{source}/connection"
+    assert client.request("DELETE", url, headers=auth("alice")).status_code == 401
+    assert client.request("DELETE", "/v1/admin/sources/operations/connection", headers=headers).status_code == 404
+    assert client.request("DELETE", url, headers=headers).json()["status"] == "deleted"
+    assert client.request("DELETE", url, headers=headers).status_code == 404
+    assert source not in {row["id"] for row in client.get("/v1/admin/sources", headers=headers).json()}
+    matrix = client.get("/v1/admin/grants", headers=headers).json()
+    assert source not in matrix["sources"]
+    assert not any(grant["source_id"] == source for grant in matrix["grants"])
+    assert any(point["version_id"] == hit["version_id"] for point in index.indexed)
+    assert worker.cleanup_retired_index()
+    assert not any(point["version_id"] == hit["version_id"] for point in index.indexed)
+    with engine.connect() as conn:
+        assert conn.scalar(source_connections.select().where(source_connections.c.source_id == source)) is None
+        assert conn.scalar(audit.select().where(audit.c.operation == "delete_source")) is not None
+
+
+def test_catalog_retains_previous_version_and_answer_uses_current_version(scenario, monkeypatch):
+    from hub.connectors import ImportedDocument
+
+    client, _, index = scenario
+    monkeypatch.setattr(admin, "index", lambda: index)
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-catalog-admin-key")
+    monkeypatch.setenv("RAG_KNOWLEDGE_KEY", "synthetic-catalog-owner-key")
+    monkeypatch.setenv("GENERATOR", "mock")
+    worker.seed()
+    admin_key = {"X-Operator-Key": "synthetic-catalog-admin-key"}
+    owner_key = {"X-Operator-Key": "synthetic-catalog-owner-key"}
+    original_url = "https://github.com/synthetic/atlas/blob/main/README.md"
+    records = [ImportedDocument("README.md", "Atlas", "first", "OPS-987. First synthetic procedure.", original_url)]
+    monkeypatch.setattr(worker, "connection_documents", lambda *_: records)
+
+    result = client.post("/v1/admin/sources", headers=owner_key, json={
+        "name": "Version test", "connector": "github", "repository": "synthetic/atlas",
+    })
+    assert result.status_code == 201
+    source = result.json()["source_id"]
+    catalog = f"/v1/admin/catalog?source_id={source}"
+    assert client.get(catalog, headers=owner_key).json() == []
+    assert worker.run_job({source})
+    documents = client.get(catalog, headers=owner_key).json()
+    assert len(documents) == 1 and documents[0]["published"]
+    document = documents[0]["id"]
+    card_path = f"/v1/admin/catalog/{document}"
+    assert client.get(card_path, headers=auth("alice")).status_code == 401
+    first = client.get(card_path, headers=owner_key).json()
+    assert first["source_url"] is None
+    assert set(first["versions"][0]) == {"id", "published_at", "fragment_count", "rules_version", "restorable"}
+    first_version = first["current_version_id"]
+    assert first["versions"][0]["id"] == first_version
+
+    for subject in ("agent", default_group_id("alice")):
+        assert client.request("PUT", "/v1/admin/grants", headers=admin_key, json={
+            "subject": subject, "source": source, "allowed": True,
+        }).status_code == 200
+    query = {"query": "OPS-987"}
+    answer = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert answer["citations"][0]["version_id"] == first_version
+
+    records[0] = ImportedDocument("README.md", "Atlas révision", "second", "OPS-987. Updated synthetic procedure.", original_url)
+    assert client.post(f"/v1/admin/sources/{source}/sync", headers=owner_key).status_code == 202
+    assert worker.run_job({source})
+    second = client.get(card_path, headers=owner_key).json()
+    current_version = second["current_version_id"]
+    assert second["title"] == "Atlas révision" and current_version != first_version
+    assert [version["id"] for version in second["versions"]] == [current_version, first_version]
+    assert all(version["published_at"] and version["fragment_count"] == 1 for version in second["versions"])
+    updated = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert "Updated synthetic procedure" in updated["answer"]
+    assert updated["citations"][0]["version_id"] == current_version
+    assert client.get(answer["citations"][0]["url"], headers=auth("alice")).status_code == 404
+
+    publication_path = f"{card_path}/publication"
+    payload = {"version_id": first_version, "expected_version_id": current_version}
+    assert client.request("PUT", publication_path, headers=auth("alice"), json=payload).status_code == 401
+    assert client.request("PUT", publication_path, headers=owner_key, json={
+        **payload, "expected_version_id": first_version,
+    }).status_code == 409
+    assert client.request("PUT", publication_path, headers=owner_key, json=payload).json() == {
+        "current_version_id": first_version,
+    }
+    answer_after_restore = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert "First synthetic procedure" in answer_after_restore["answer"]
+    assert answer_after_restore["citations"][0]["version_id"] == first_version
+
+    assert client.request("PUT", publication_path, headers=owner_key, json={
+        "version_id": None, "expected_version_id": first_version,
+    }).json() == {"current_version_id": None}
+    assert client.post("/v1/answer", headers=auth("alice"), json=query).json()["status"] == "insufficient_evidence"
+    assert client.post(f"/v1/admin/sources/{source}/sync", headers=owner_key).status_code == 202
+    assert worker.run_job({source})
+    assert client.get(card_path, headers=owner_key).json()["current_version_id"] is None
+    while worker.cleanup_retired_index():
+        pass
+    assert not any(point["version_id"] == current_version for point in index.indexed)
+    assert client.request("PUT", publication_path, headers=owner_key, json={
+        "version_id": current_version, "expected_version_id": None,
+    }).json() == {"current_version_id": current_version}
+    assert client.post("/v1/answer", headers=auth("alice"), json=query).json()["citations"][0]["version_id"] == current_version
+
+    records.clear()
+    assert client.post(f"/v1/admin/sources/{source}/sync", headers=owner_key).status_code == 202
+    assert worker.run_job({source})
+    assert client.get(catalog, headers=owner_key).json() == [
+        {"id": document, "title": "Atlas révision", "published": False},
+    ]
+    retired = client.get(card_path, headers=owner_key).json()
+    assert retired["current_version_id"] is None and len(retired["versions"]) == 2
+    assert client.request("PUT", "/v1/admin/rules", headers=admin_key, json={
+        "id": "ARCHIVE_TAG", "pattern": "synthetic procedure", "scope": "index",
+    }).status_code == 200
+    rejected = client.request("PUT", publication_path, headers=owner_key, json={
+        "version_id": first_version, "expected_version_id": None,
+    })
+    assert rejected.status_code == 409 and rejected.json()["detail"] == "version_rules_outdated"
+
+
+def test_source_wizard_preview_validates_connector_without_saving_it(scenario, monkeypatch):
+    client, _, _ = scenario
+    monkeypatch.setenv("RAG_KNOWLEDGE_KEY", "synthetic-preview-key")
+    worker.seed()
+    headers = {"X-Operator-Key": "synthetic-preview-key"}
+    original_client = httpx.Client
+
+    def transport(request):
+        if "/commits/" in request.url.path:
+            return httpx.Response(200, json={"sha": "abc"})
+        assert "/git/trees/" in request.url.path
+        return httpx.Response(200, json={"truncated": False, "tree": [
+            {"path": "README.md", "type": "blob", "mode": "100644"},
+            {"path": "application.py", "type": "blob", "mode": "100644"},
+        ]})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(transport), **kwargs,
+    ))
+    payload = {"name": "Preview", "connector": "github", "repository": "synthetic/atlas", "ref": "main"}
+    before = client.get("/v1/admin/sources", headers=headers).json()
+    assert client.post("/v1/admin/sources/preview", headers=auth("alice"), json=payload).status_code == 401
+    response = client.post("/v1/admin/sources/preview", headers=headers, json=payload)
+    assert response.status_code == 200 and response.json() == {"documents": 1}
+    assert client.get("/v1/admin/sources", headers=headers).json() == before
+    assert client.post("/v1/admin/sources/preview", headers=headers, json={
+        **payload, "repository": "https://example.invalid",
+    }).status_code == 422
+
+
+def test_upload_replacement_preserves_identity_permissions_and_working_original(scenario, monkeypatch):
+    from sqlalchemy import select
+    from hub.db import upload_replacements, uploads
+
+    client, engine, _ = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-upload-version-key")
+    monkeypatch.setenv("GENERATOR", "mock")
+    monkeypatch.setenv("RERANKER", "rrf")
+    worker.seed()
+    headers = {"X-Operator-Key": "synthetic-upload-version-key", "X-Upload-Filename": "DEMO-901.txt"}
+    original = b"DEMO-901. First procedure."
+    created = client.post("/v1/admin/uploads", headers=headers, content=original).json()
+    job_id, document_id = created["job_id"], created["document_id"]
+    assert worker.run_job({job_id})
+    for subject in ("agent", default_group_id("alice")):
+        assert client.request("PUT", "/v1/admin/grants", headers=headers, json={
+            "subject": subject, "source": "uploads", "allowed": True,
+        }).status_code == 200
+    assert client.request("PUT", f"/v1/admin/documents/{document_id}/access", headers=headers, json={
+        "restricted": True, "principals": ["agent", default_group_id("alice")],
+    }).status_code == 200
+    query = {"query": "DEMO-901"}
+    first = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert "First procedure." in first["answer"]
+    path = f"/v1/admin/uploads/{job_id}"
+    assert client.request("PUT", path, headers=auth("alice"), content=b"unauthorized").status_code == 401
+    assert client.request("PUT", path, headers=headers, content=b"   ").status_code == 202
+    assert client.request("PUT", path, headers=headers, content=b"concurrent").status_code == 409
+    for _ in range(3):
+        assert worker.run_job({job_id})
+    unchanged = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert unchanged["citations"][0]["version_id"] == first["citations"][0]["version_id"]
+    with engine.connect() as conn:
+        assert conn.scalar(select(uploads.c.content).where(uploads.c.job_id == job_id)) == original
+        assert conn.scalar(select(upload_replacements.c.job_id)) is None
+
+    updated = b"DEMO-901. Updated procedure."
+    queued = client.request("PUT", path, headers=headers, content=updated)
+    assert queued.status_code == 202 and queued.json()["document_id"] == document_id
+    assert worker.run_job({job_id})
+    assert len(client.get("/v1/admin/uploads", headers=headers).json()) == 1
+    current = client.post("/v1/answer", headers=auth("alice"), json=query).json()
+    assert "Updated procedure." in current["answer"]
+    assert current["citations"][0]["document_id"] == document_id
+    assert client.get(first["citations"][0]["url"], headers=auth("alice")).status_code == 404
+    assert client.post("/v1/answer", headers=auth("bob"), json=query).json()["status"] == "insufficient_evidence"
+    card = client.get(f"/v1/admin/catalog/{document_id}", headers=headers).json()
+    assert len(card["versions"]) == 2 and card["current_version_id"] == current["citations"][0]["version_id"]
+    with engine.connect() as conn:
+        assert conn.scalar(select(uploads.c.content).where(uploads.c.job_id == job_id)) == updated
+        assert conn.scalar(select(upload_replacements.c.job_id)) is None
+
+
+def test_admin_agent_key_lifecycle(scenario, monkeypatch):
+    from hub import auth as auth_module
+
+    from hub.db import document_grants, documents
+
+    client, engine, _ = scenario
+    monkeypatch.setenv("RAG_DEMO_AUTH", "0")
+    monkeypatch.setenv("RAG_DELEGATION_SECRET", "test-signing-secret-with-at-least-32-characters")
+    auth_module.set_password("operator", "synthetic-operator-password", "platform_admin")
+    auth_module.set_password("alice", "synthetic-alice-password")
+
+    def login(user):
+        response = client.post("/v1/auth/login", json={"username": user, "password": f"synthetic-{user}-password"})
+        assert response.status_code == 200
+        return {"Cookie": response.headers["set-cookie"].split(";", 1)[0],
+                "X-CSRF-Token": response.json()["csrf_token"]}
+
+    operator = login("operator")
+    alice = login("alice")
+    agents = "/v1/admin/agents"
+    body = {"id": "external-test"}
+    assert client.post(agents, headers=alice, json=body).status_code == 403
+    assert client.post(agents, headers=operator, json={"id": "agent"}).status_code == 409
+    created = client.post(agents, headers=operator, json=body)
+    assert created.status_code == 201 and created.headers["cache-control"] == "no-store"
+    assert client.post(agents, headers=operator, json=body).status_code == 409
+    key = created.json()["api_key"]
+    chat_agents = "/v1/auth/chat-agents"
+    assert client.get(chat_agents).status_code == 401
+    assert client.get(chat_agents, headers=alice).json() == []
+    selected = {**alice, "X-Chat-Agent": "external-test"}
+    assert client.get("/v1/sources", headers=selected).status_code == 403
+    chat_grant = f"{agents}/external-test/chat-groups/{default_group_id('alice')}"
+    assert client.request("PUT", chat_grant, headers=alice, json={"allowed": True}).status_code == 403
+    assert client.request("PUT", chat_grant, headers=operator, json={"allowed": True}).status_code == 204
+    assert client.get(chat_agents, headers=alice).json() == ["external-test"]
+    assert client.get("/v1/sources", headers=selected).json() == []
+    assert client.get("/v1/sources", headers={**operator, "X-Chat-Agent": "external-test"}).status_code == 403
+    assert client.request("PUT", "/v1/admin/grants", headers=operator, json={
+        "subject": "external-test", "source": "internal", "allowed": True,
+    }).status_code == 200
+    assert [source["id"] for source in client.get("/v1/sources", headers=selected).json()] == ["internal"]
+    assert client.request("PUT", chat_grant, headers=operator, json={"allowed": False}).status_code == 204
+    assert client.get("/v1/sources", headers=selected).status_code == 403
+    assert client.request("PUT", chat_grant, headers=operator, json={"allowed": True}).status_code == 204
+    assert client.request("PUT", "/v1/admin/grants", headers=operator, json={
+        "subject": "external-test", "source": "internal", "allowed": False,
+    }).status_code == 200
+    listed = client.get(agents, headers=operator).json()
+    assert {"id": "external-test", "has_key": True, "chat_groups": [default_group_id("alice")]} in listed
+    delegate = "/v1/auth/delegation"
+    request = {"agent_id": "external-test"}
+    token = client.post(delegate, headers=alice, json=request).json()["access_token"]
+
+    def sources(api_key):
+        headers = {"Authorization": f"Bearer {token}", "X-Agent-Key": api_key}
+        return client.get("/v1/sources", headers=headers)
+
+    assert sources(key).json() == []
+    path = f"{agents}/external-test/key"
+    rotated = client.post(path, headers=operator)
+    assert rotated.status_code == 200
+    new_key = rotated.json()["api_key"]
+    assert sources(key).status_code == 401
+    assert sources(new_key).status_code == 401
+    token = client.post(delegate, headers=alice, json=request).json()["access_token"]
+    assert sources(new_key).status_code == 200
+    assert client.request("DELETE", path, headers=operator).status_code == 204
+    assert sources(new_key).status_code == 401
+    assert client.get(chat_agents, headers=alice).json() == []
+    assert client.post(delegate, headers=alice, json=request).status_code == 404
+
+    assert client.request("DELETE", f"{agents}/external-test", headers=alice).status_code == 403
+    assert client.request("DELETE", f"{agents}/agent", headers=operator).status_code == 409
+    assert client.request("PUT", "/v1/admin/grants", headers=operator, json={
+        "subject": "external-test", "source": "internal", "allowed": True,
+    }).status_code == 200
+    with engine.begin() as conn:
+        document_id = conn.scalar(select(documents.c.id).limit(1))
+        conn.execute(document_grants.insert().values(document_id=document_id, principal_id="external-test"))
+    assert client.request("DELETE", f"{agents}/external-test", headers=operator).status_code == 204
+    with engine.connect() as conn:
+        assert conn.scalar(select(document_grants.c.principal_id).where(
+            document_grants.c.principal_id == "external-test",
+        )) is None
+    assert all(agent["id"] != "external-test" for agent in client.get(agents, headers=operator).json())
+    replacement = client.post(agents, headers=operator, json=body)
+    assert replacement.status_code == 201
+    assert client.get(chat_agents, headers=alice).json() == []
+    replacement_key = replacement.json()["api_key"]
+    assert sources(replacement_key).status_code == 401
+    token = client.post(delegate, headers=alice, json=request).json()["access_token"]
+    assert sources(replacement_key).json() == []

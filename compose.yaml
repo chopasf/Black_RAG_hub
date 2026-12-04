@@ -1,10 +1,14 @@
+name: black_rag_hub
+
 x-backend: &backend
   build: .
-  environment:
+  environment: &backend_env
     DATABASE_URL: postgresql+psycopg://rag:rag@postgres/rag
     QDRANT_URL: http://qdrant:6333
     HF_HOME: /models
     HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+    CONNECTOR_SECRET_KEY: ${CONNECTOR_SECRET_KEY:-}
+    DOCLING_OCR: ${DOCLING_OCR:-}
     MASK_HMAC_KEY: ${MASK_HMAC_KEY:-}
     RAG_DEMO_AUTH: ${RAG_DEMO_AUTH:-0}
     RAG_COOKIE_SECURE: ${RAG_COOKIE_SECURE:-1}
@@ -48,7 +52,11 @@ services:
       - qdrant:/qdrant/storage
   api:
     <<: *backend
-    command: sh -c 'alembic upgrade head && uvicorn hub.api:app --host 0.0.0.0 --no-access-log'
+    environment:
+      <<: *backend_env
+      RAG_ADMIN_USERNAME: ${RAG_ADMIN_USERNAME:-local-admin}
+      RAG_ADMIN_PASSWORD: ${RAG_ADMIN_PASSWORD:-}
+    command: sh -c 'alembic upgrade head && python -m hub.bootstrap_admin && uvicorn hub.api:app --host 0.0.0.0 --no-access-log'
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -64,6 +72,8 @@ services:
       QDRANT_URL: http://qdrant:6333
       HF_HOME: /models
       HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      CONNECTOR_SECRET_KEY: ${CONNECTOR_SECRET_KEY:-}
+      DOCLING_OCR: ${DOCLING_OCR:-}
       MASK_HMAC_KEY: ${MASK_HMAC_KEY:-}
       RAG_ADMIN_KEY: ${RAG_ADMIN_KEY:-}
       RAG_SECURITY_KEY: ${RAG_SECURITY_KEY:-}

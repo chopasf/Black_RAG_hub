@@ -18,7 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from hub.admin import router as admin_router
-from hub.auth import reading_identities, router as auth_router
+from hub.auth import INTERNAL_AGENT, reading_identities, require_chat_agent, router as auth_router
 from hub.db import accounts, answer_feedback, audit, chunks, documents, engine, sources, versions, visible_documents
 from hub.generation import ProviderFailure, generate
 from hub.index import index
@@ -127,7 +127,11 @@ def audited(operation, request, key, bearer):
         raise HTTPException(503, {"status": status, "request_id": request_id}) from None
     finally:
         try:
-            if "policy" not in details:
+            if status == "chat_agent_unavailable":
+                details["policy"] = {
+                    "decision": "deny", "reason": status, "rule": "chat_agent_group_assignment",
+                }
+            elif "policy" not in details:
                 denied = status in {"invalid_credentials", "login_required", "invalid_csrf_token"}
                 details["policy"] = {
                     "decision": "deny" if denied else ("allow" if agent and user else "undetermined"),
@@ -151,8 +155,15 @@ def require_current_mask_rules(details):
         raise HTTPException(503, "mask_rules_changed_retry")
 
 
-def current(identities):
+def recheck_chat_access(conn, identities, details):
+    agent, user = identities
+    if details["client"] == "web" and agent != INTERNAL_AGENT:
+        require_chat_agent(conn, user, agent)
+
+
+def current(identities, details):
     with engine.connect() as conn:
+        recheck_chat_access(conn, identities, details)
         return {doc["published_version"]: doc for doc in visible_documents(conn, identities)}
 
 
@@ -166,8 +177,8 @@ def safe_rows(allowed, ids, events):
     return [dict(row, text=mask(row["text"], events, "context")) for row in rows]
 
 
-def active_hits(hits, identities):
-    allowed = current(identities)
+def active_hits(hits, identities, details):
+    allowed = current(identities, details)
     return [hit for hit in hits if hit.version_id in allowed]
 
 
@@ -175,7 +186,7 @@ def retrieve(body, identities, details):
     events = details["masking"]
     query = mask(body.query, events, "query").strip()
     details["query"] = query
-    allowed = current(identities)
+    allowed = current(identities, details)
     candidates = dict(index().candidates(query, allowed)) if query and allowed else {}
     details["policy"] = {
         "decision": "allow" if allowed else "deny",
@@ -183,7 +194,7 @@ def retrieve(body, identities, details):
         "rule": "agent_and_group_source_and_document_acl",
         "allowed_versions": len(allowed),
     }
-    allowed = current(identities)
+    allowed = current(identities, details)
     rows = safe_rows(allowed, candidates, events)
     source_urls = {}
     if rows:
@@ -223,7 +234,7 @@ def retrieve(body, identities, details):
             url=f"/v1/documents/{doc['id']}?version_id={row['version_id']}&chunk_id={row['id']}",
             score=score, score_type=score_type, source_id=doc["source_id"], source_url=source_url if source_url and "[" not in source_url else None,
         ))
-    return query, active_hits(hits, identities)
+    return query, active_hits(hits, identities, details)
 
 
 def record_hits(details, hits):
@@ -249,7 +260,7 @@ def search(body: Query, request: Request, key: str = Depends(agent_key), bearer:
 def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
     with audited("answer", request, key, bearer) as (request_id, identities, details):
         query, hits = retrieve(body, identities, details)
-        hits = active_hits(hits, identities)
+        hits = active_hits(hits, identities, details)
         record_hits(details, hits)
         if hits:
             require_current_mask_rules(details)
@@ -271,7 +282,7 @@ def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer:
             cited = list(dict.fromkeys(completion.chunk_ids))
             if cited and all(item in by_id for item in cited) and completion.answer.strip():
                 cleaned = mask(completion.answer, details["masking"], "answer").strip()
-                still_allowed = active_hits(hits, identities)
+                still_allowed = active_hits(hits, identities, details)
                 if cleaned and len(still_allowed) == len(hits):
                     details["citations"] = cited
                     return AnswerResult(
@@ -289,10 +300,10 @@ def answer(body: Query, request: Request, key: str = Depends(agent_key), bearer:
 @app.get("/v1/sources", response_model=list[SourceResult])
 def source_list(request: Request, key: str = Depends(agent_key), bearer: HTTPAuthorizationCredentials = Depends(user_token)):
     with audited("sources", request, key, bearer) as (_, identities, details):
-        source_ids = {doc["source_id"] for doc in current(identities).values()}
+        source_ids = {doc["source_id"] for doc in current(identities, details).values()}
         with engine.connect() as conn:
             rows = conn.execute(select(sources).where(sources.c.id.in_(source_ids))).mappings().all()
-        current_ids = {doc["source_id"] for doc in current(identities).values()}
+        current_ids = {doc["source_id"] for doc in current(identities, details).values()}
         require_current_mask_rules(details)
         return [SourceResult(
             id=row["id"], name=mask(row["name"], details["masking"], "source"), kind=row["kind"],
@@ -307,7 +318,7 @@ def document(
 ):
     with audited("document", request, key, bearer) as (_, identities, details):
         details["document_id"] = str(document_id)
-        allowed = current(identities)
+        allowed = current(identities, details)
         version = next((v for v, doc in allowed.items() if doc["id"] == str(document_id)), None)
         if version is None:
             with engine.connect() as conn:
@@ -336,7 +347,7 @@ def document(
                 for row in rows
             ],
         )
-        if version not in current(identities):
+        if version not in current(identities, details):
             details["policy"] = {"decision": "deny", "reason": "access_changed",
                                  "rule": "agent_and_group_source_and_document_acl"}
             raise HTTPException(404, "document_unavailable")
@@ -363,6 +374,7 @@ def rate_answer(
         comment = mask(body.comment.strip(), details["masking"], "feedback")
         require_current_mask_rules(details)
         with engine.begin() as conn:
+            recheck_chat_access(conn, identities, details)
             event_id = conn.scalar(select(audit.c.id).where(
                 audit.c.request_id == str(answer_id), audit.c.operation == "answer",
                 audit.c.user_id == identities[1], audit.c.agent == identities[0],

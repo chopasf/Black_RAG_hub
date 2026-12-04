@@ -1,11 +1,11 @@
 """Catalog, policy and audit tables shared by the API and worker."""
 
 import os
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy import (
     JSON, Boolean, Column, DateTime, Float, ForeignKey, Integer, LargeBinary, MetaData, String, Table,
-    Text, UniqueConstraint, create_engine, false, func, select,
+    Text, UniqueConstraint, create_engine, false, func, select, true,
 )
 
 UPLOAD_SOURCE_ID = "uploads"
@@ -48,11 +48,29 @@ chunks = Table(
 principals = Table(
     "principals", metadata, Column("id", String, primary_key=True),
     Column("kind", String, nullable=False), Column("token_hash", String, unique=True),
+    Column("username", String(128), unique=True),
 )
+principal_username = func.coalesce(principals.c.username, principals.c.id)
+
+
+def new_user_principal_id(conn, username):
+    existing = conn.scalar(select(principals.c.kind).where(principals.c.id == username))
+    if existing is None:
+        return username
+    if existing == "user":
+        return "user-" + uuid4().hex
+    raise ValueError("Account ID already belongs to a non-user principal.")
+
+
 access_groups = Table(
     "access_groups", metadata,
     Column("id", ForeignKey("principals.id"), primary_key=True),
     Column("name", String(128), nullable=False, unique=True),
+)
+chat_agent_groups = Table(
+    "chat_agent_groups", metadata,
+    Column("agent_id", ForeignKey("principals.id", ondelete="CASCADE"), primary_key=True),
+    Column("group_id", ForeignKey("access_groups.id", ondelete="CASCADE"), primary_key=True),
 )
 group_members = Table(
     "group_members", metadata,
@@ -106,11 +124,33 @@ jobs = Table(
     Column("status", String, nullable=False), Column("attempts", Integer, nullable=False),
 )
 
+source_connections = Table(
+    "source_connections", metadata,
+    Column("source_id", ForeignKey("sources.id", ondelete="CASCADE"), primary_key=True),
+    Column("connector", String, nullable=False),
+    Column("config", JSON, nullable=False),
+    Column("secret", LargeBinary),
+    Column("schedule", String, nullable=False, server_default="manual"),
+    Column("enabled", Boolean, nullable=False, server_default=true()),
+    Column("last_sync_at", DateTime(timezone=True)),
+    Column("last_attempt_at", DateTime(timezone=True)),
+    Column("last_error", String),
+    Column("processed_documents", Integer, nullable=False, server_default="0"),
+)
+
 uploads = Table(
     "upload_payloads", metadata,
     Column("job_id", ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True),
     Column("extension", String(5), nullable=False),
     Column("content", LargeBinary, nullable=False),
+)
+
+upload_replacements = Table(
+    "upload_replacements", metadata,
+    Column("job_id", ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True),
+    Column("extension", String(5), nullable=False),
+    Column("content", LargeBinary, nullable=False),
+    Column("name", String, nullable=False),
 )
 
 file_uploads = Table(
@@ -128,7 +168,7 @@ mask_config = Table(
 )
 retired_index_versions = Table(
     "retired_index_versions", metadata,
-    Column("version_id", ForeignKey("versions.id"), primary_key=True),
+    Column("version_id", String, primary_key=True),
 )
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://rag:rag@localhost/rag")

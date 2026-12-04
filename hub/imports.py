@@ -10,7 +10,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from hub.connectors import ImportedDocument, github_documents, google_documents
+from hub.connectors import (
+    ImportedDocument, github_documents, github_selection, google_document_selection, google_documents,
+    google_folder_documents, google_folder_selection,
+)
 
 FIXTURES = Path("fixtures")
 FILE_EXTENSIONS = {".txt", ".pdf", ".docx", ".md", ".html"}
@@ -24,12 +27,28 @@ SOURCE_KINDS = {
 def converter():
     from docling.document_converter import DocumentConverter
 
-    return DocumentConverter()
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import PdfFormatOption
+
+    settings = os.getenv("DOCLING_OCR")
+    if not settings:
+        return DocumentConverter()
+    options = PdfPipelineOptions()
+    options.do_ocr = settings == "1"
+    return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
 
 
 def normalize(body, kind):
     from docling.datamodel.base_models import InputFormat
 
+    if isinstance(body, (bytes, bytearray)):
+        from io import BytesIO
+
+        from docling.datamodel.base_models import DocumentStream
+
+        source = DocumentStream(name=f"document.{kind}", stream=BytesIO(bytes(body)))
+        return converter().convert(source).document.export_to_markdown()
     return converter().convert_string(body, InputFormat(kind)).document.export_to_markdown()
 
 
@@ -89,7 +108,7 @@ def google_snapshot():
     service = build("drive", "v3", http=SnapshotTransport(), static_discovery=True)
     records = google_documents(service, ["synthetic-atlas"])
     return [
-        ImportedDocument(doc.external_id, doc.title, doc.revision, normalize(doc.body, "html"))
+        ImportedDocument(doc.external_id, doc.title, doc.revision, normalize(doc.body, doc.format))
         for doc in records
     ]
 
@@ -101,6 +120,80 @@ def configured_sources():
     if os.getenv("GOOGLE_DOC_IDS"):
         sources["google-live"] = "google_docs"
     return sources
+
+
+GITHUB_REPOSITORY_PATTERN = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+
+
+def connection_documents(connector, config, credential=""):
+    """Fetch documents for an admin-managed connection.
+
+    The crawl is all-or-nothing: a failed or partial listing raises before any
+    document is returned, so an incomplete sync can never look like a deletion.
+    """
+    config = config or {}
+    if connector == "github":
+        repository = (config.get("repository") or "").strip()
+        if not re.fullmatch(GITHUB_REPOSITORY_PATTERN, repository):
+            raise ValueError("invalid_github_repository")
+        ref = (config.get("ref") or "").strip()
+        paths = tuple(config.get("paths") or ()) or None
+        with httpx.Client(timeout=15) as client:
+            records = github_documents(client, repository, ref, credential or "", paths)
+        return [
+            ImportedDocument(
+                doc.external_id, doc.title, doc.revision,
+                normalize(doc.body, "md") if doc.title.lower().endswith(".md") else doc.body, doc.url,
+            )
+            for doc in records
+        ]
+    if connector == "google_docs":
+        folder_id = (config.get("folder_id") or "").strip()
+        file_ids = [item.strip() for item in config.get("doc_ids", []) if item.strip()]
+        if not folder_id and not file_ids:
+            raise ValueError("no_selected_google_docs")
+        if not credential:
+            raise ValueError("google_credentials_required")
+        with google_drive_service(credential) as service:
+            records = (
+                google_folder_documents(service, folder_id) if folder_id
+                else google_documents(service, file_ids)
+            )
+        return [
+            ImportedDocument(doc.external_id, doc.title, doc.revision, normalize(doc.body, doc.format), doc.url)
+            for doc in records
+        ]
+    raise ValueError("unknown_connector")
+
+
+def google_drive_service(credential):
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    credentials = Credentials.from_authorized_user_info(
+        json.loads(credential), scopes=["https://www.googleapis.com/auth/drive.readonly"],
+    )
+    return build("drive", "v3", credentials=credentials, static_discovery=True)
+
+
+def preview_connection(connector, config, credential):
+    """Check access and count selected files using metadata only."""
+    if connector == "github":
+        with httpx.Client(timeout=15) as client:
+            _, _, _, selected = github_selection(
+                client, config["repository"], config.get("ref", ""), credential, config.get("paths"),
+            )
+        return {"documents": len(selected)}
+    with google_drive_service(credential) as service:
+        folder = config.get("folder_id")
+        selected = google_folder_selection(service, folder) if folder else google_document_selection(service, config["doc_ids"])
+        return {"documents": sum(1 for _ in selected)}
+
+
+def test_connection(connector, config, credential=""):
+    """Dry-run a connection using the real adapter without publishing anything."""
+    records = connection_documents(connector, config, credential)
+    return {"documents": len(records)}
 
 
 def snapshot(source):
@@ -137,7 +230,7 @@ def snapshot(source):
         with build("drive", "v3", credentials=credentials, static_discovery=True) as service:
             records = google_documents(service, file_ids)
         return [
-            ImportedDocument(doc.external_id, doc.title, doc.revision, normalize(doc.body, "html"), doc.url)
+            ImportedDocument(doc.external_id, doc.title, doc.revision, normalize(doc.body, doc.format), doc.url)
             for doc in records
         ]
     return [file_document(FIXTURES / f"{source}.txt")]

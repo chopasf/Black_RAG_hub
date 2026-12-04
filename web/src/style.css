@@ -81,7 +81,7 @@ aside { background: var(--sidebar); border: 0; border-right: 1px solid var(--lin
 section { background: var(--bg); border: 0; border-radius: 0; padding: 34px clamp(22px, 6vw, 100px); min-width: 0; }
 aside h2 { margin: 27px 0 12px; color: var(--muted); font-size: .76rem; text-transform: uppercase; letter-spacing: .09em; }
 label { display: block; color: var(--muted); font-size: .82rem; font-weight: 600; margin-bottom: .5rem; }
-select, textarea, input:not([type]), input[type="text"], input[type="number"], input[type="password"] { color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 11px; padding: 11px 13px; width: 100%; outline: none; transition: border-color .18s, box-shadow .18s, background .18s; }
+select, textarea, input:not([type]), input[type="search"], input[type="text"], input[type="number"], input[type="password"] { color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 11px; padding: 11px 13px; width: 100%; outline: none; transition: border-color .18s, box-shadow .18s, background .18s; }
 select:focus, textarea:focus, input:focus { border-color: var(--accent-strong); box-shadow: 0 0 0 3px rgba(146,120,245,.13); }
 select { margin-bottom: 1.5rem; }
 textarea { min-height: 120px; resize: vertical; line-height: 1.6; }
@@ -111,6 +111,7 @@ aside ul { list-style: none; padding: 0; margin: 0; }
 aside li { border-radius: 8px; padding: 9px 10px; color: var(--text); font-size: .85rem; }
 aside li::before { content: '▤'; color: var(--accent-text); margin-right: 10px; }
 aside li { overflow-wrap: anywhere; }
+.source-list-group h3 { margin: .75rem 0 .1rem; color: var(--muted); font-size: .78rem; }
 aside p { color: var(--muted); font-size: .83rem; }
 input[type="password"] { max-width: 360px; margin-right: .5rem; }
 input[type="file"] { display: block; max-width: 100%; margin: .65rem 0 1rem; color: var(--muted); font-size: .82rem; }
@@ -118,8 +119,23 @@ article > table { table-layout: fixed; overflow-wrap: anywhere; }
 table { border-collapse: collapse; width: 100%; font-size: .84rem; }
 td, th { text-align: left; padding: .8rem .75rem; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; font-weight: 700; }
+th.source-group-heading { background: var(--panel-2); color: var(--accent-text); text-transform: none; }
+th[scope="row"] { color: var(--text); font-size: inherit; text-transform: none; letter-spacing: normal; font-weight: 500; }
 td { color: var(--text); }
 .scroll { overflow: auto; }
+.catalog-document { margin-top: 1rem; }
+.catalog-overview { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; }
+.catalog-overview dt { color: var(--muted); font-size: .78rem; }
+.catalog-overview dd { margin: .2rem 0 0; font-weight: 600; }
+.source-actions { display: grid; justify-items: start; gap: .4rem; }
+.source-actions button { margin: 0; }
+.source-delete, .delete-action { color: var(--danger); background: transparent; border-color: var(--line); }
+.source-delete:hover:not(:disabled), .delete-action:hover:not(:disabled) { background: var(--danger-bg); }
+.upload-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.account-edit { margin: 1.25rem 0; padding: 1rem; border: 1px solid var(--line); border-radius: 11px; }
+.account-edit input { margin-bottom: .75rem; }
+.source-steps { display: flex; flex-wrap: wrap; gap: .45rem 1rem; padding-left: 1.25rem; color: var(--muted); font-size: .82rem; }
+.source-steps [aria-current="step"] { color: var(--accent-text); font-weight: 700; }
 article details { color: var(--text); }
 article summary { cursor: pointer; color: var(--accent-text); padding: 8px 0; }
 article input[type="checkbox"] { accent-color: var(--accent-strong); width: 17px; height: 17px; }
@@ -277,3 +293,17 @@ main > header nav .theme-toggle { font-size: 1.2rem; line-height: 1; min-width: 
   .monitoring-columns { grid-template-columns: 1fr; gap: 0; }
   .monitoring .metric-panel { padding: 14px; }
 }
+
+.upload-toolbar { gap: .4rem; }
+.audit-details-row .event-details { margin-top: 0; }
+
+.list-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: .75rem; margin-top: 1rem; }
+.list-filters select, .admin-list select { margin: 0; }
+.admin-list { max-height: calc(44px + 4 * 72px); border: 1px solid var(--line); border-radius: 10px; scrollbar-gutter: stable; }
+.admin-list table { table-layout: fixed; min-width: 550px; }
+.admin-list thead th { position: sticky; top: 0; height: 44px; background: var(--panel-2); z-index: 1; }
+.admin-list tbody tr { height: 72px; }
+.admin-list td { padding-block: .35rem; }
+.admin-list button { margin: 0; padding: .25rem .55rem; }
+.admin-list td > small { display: block; }
+.list-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
