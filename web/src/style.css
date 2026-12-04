@@ -307,3 +307,23 @@ main > header nav .theme-toggle { font-size: 1.2rem; line-height: 1; min-width: 
 .admin-list button { margin: 0; padding: .25rem .55rem; }
 .admin-list td > small { display: block; }
 .list-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.mask-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 12px;
+}
+.mask-preview-text {
+  min-height: 3rem;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.mask-preview-text mark { background: #ffe189; color: #332600; }
+.mask-preview-warnings {
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}

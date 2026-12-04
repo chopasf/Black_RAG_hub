@@ -112,7 +112,66 @@ def use_rules(rules, scope):
         ACTIVE.reset(token)
 
 
-def mask(text, events=None, location="text"):
+class MaskPreview:
+    """Track positions through the same substitutions used by mask()."""
+
+    def __init__(self, text):
+        self.origins = [(i, i + 1, False) for i in range(len(text))]
+        self.matched = bytearray(len(text))
+        self.task_ids = [match.span() for match in regex.finditer(r"\b[A-Z][A-Z0-9]+-\d+\b", text)]
+        self.warnings = []
+
+    @staticmethod
+    def ranges(flags):
+        ranges = []
+        start = None
+        for i, marked in enumerate(flags):
+            if marked and start is None:
+                start = i
+            elif not marked and start is not None:
+                ranges.append([start, i])
+                start = None
+        if start is not None:
+            ranges.append([start, i + 1])
+        return ranges
+
+    def apply(self, rule, changes):
+        # Skip escaped characters and character classes when looking for wildcards.
+        tokens = regex.findall(r"\\.|\[(?:\\.|[^\]\\])*\]|\.[*+]\??", rule.pattern)
+        if any(token in (".*", ".+") for token in tokens):
+            self.warnings.append({"rule_id": rule.id, "code": "greedy_wildcard"})
+        if not changes:
+            return
+
+        updated = []
+        cursor = 0
+        task_hit = wide_match = False
+        for start, end, size in changes:
+            updated.extend(self.origins[cursor:start])
+            origins = self.origins[start:end]
+            first = min(item[0] for item in origins)
+            last = max(item[1] for item in origins)
+            self.matched[first:last] = b"\x01" * (last - first)
+            updated.extend([(first, last, True)] * size)
+            cursor = end
+            task_hit |= any(first < task_end and last > task_start for task_start, task_end in self.task_ids)
+            wide_match |= end - start >= 12 and 2 * (end - start) >= len(self.origins)
+        updated.extend(self.origins[cursor:])
+        self.origins = updated
+        if task_hit:
+            self.warnings.append({"rule_id": rule.id, "code": "task_id_match"})
+        if wide_match:
+            self.warnings.append({"rule_id": rule.id, "code": "wide_match"})
+
+    def result(self):
+        return {
+            "before_ranges": self.ranges(self.matched),
+            "after_ranges": self.ranges(item[2] for item in self.origins),
+            "warnings": self.warnings,
+        }
+
+
+def mask(text, events=None, location="text", *, preview=None):
     active = ACTIVE.get()
     rules, scope = active if active is not None else (DEFAULTS.values(), "delivery")
     for rule in rules:
@@ -120,6 +179,7 @@ def mask(text, events=None, location="text"):
             continue
         pattern = compile_pattern(rule.pattern, rule.flags)
         count = 0
+        changes = [] if preview is not None else None
 
         def apply(match):
             nonlocal count
@@ -127,9 +187,14 @@ def mask(text, events=None, location="text"):
             if not value or value in rule.exclusions:
                 return value
             count += 1
-            return replacement(rule, value)
+            result = replacement(rule, value)
+            if changes is not None:
+                changes.append((*match.span(), len(result)))
+            return result
 
         text = pattern.sub(apply, text, timeout=0.05)
+        if preview is not None:
+            preview.apply(rule, changes)
         if count and events is not None:
             events.append({"rule_id": rule.id, "location": location, "action": rule.action, "count": count})
     return text

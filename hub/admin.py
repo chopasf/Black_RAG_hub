@@ -34,7 +34,7 @@ from hub.db import (
 from hub.imports import FILE_EXTENSIONS, GITHUB_REPOSITORY_PATTERN, preview_connection, test_connection
 from hub.index import index
 from hub.monitoring import audit_entries, dashboard, period
-from hub.masking import MaskRule, index_version, mask, read_config, rules_from, use_rules, validate_rule
+from hub.masking import MaskPreview, MaskRule, index_version, mask, read_config, rules_from, use_rules, validate_rule
 
 router = APIRouter(prefix="/v1/admin", tags=["Administration"])
 operator_key = APIKeyHeader(name="X-Operator-Key", auto_error=False)
@@ -538,7 +538,7 @@ def save_rule(rule: MaskRule, operator: str = Depends(can_change_policy)):
 
 
 @router.post("/rules/test")
-def test_mask(sample: MaskSample, _operator: str = Depends(can_review)):
+def test_mask(sample: MaskSample, response: Response, _operator: str = Depends(can_review)):
     if sample.rule is not None:
         check_rule(sample.rule)
     with engine.connect() as conn:
@@ -546,12 +546,14 @@ def test_mask(sample: MaskSample, _operator: str = Depends(can_review)):
     if sample.rule is not None:
         overrides = overrides | {sample.rule.id: sample.rule.model_dump()}
     events = []
+    preview = MaskPreview(sample.text)
     try:
         with use_rules(rules_from(overrides), sample.scope):
-            cleaned = mask(sample.text, events, "sample")
+            cleaned = mask(sample.text, events, "sample", preview=preview)
     except TimeoutError:
         raise HTTPException(422, "mask_timeout") from None
-    return {"text": cleaned, "matches": events}
+    response.headers["Cache-Control"] = "no-store"
+    return {"text": cleaned, "matches": events, **preview.result()}
 
 
 @router.get("/grants")

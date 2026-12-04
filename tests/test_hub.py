@@ -300,6 +300,30 @@ def test_operator_masking_and_grant_management(scenario, monkeypatch):
         assert sample not in repr(conn.execute(audit.select()).all())
 
 
+def test_mask_preview_tracks_removal_and_warns_about_task_ids(scenario, monkeypatch):
+    client, _, _ = scenario
+    monkeypatch.setenv("RAG_ADMIN_KEY", "synthetic-operator-test-key")
+    worker.seed()
+    headers = {"X-Operator-Key": "synthetic-operator-test-key"}
+    sample = "🙂 OPS-314, OPS-208; atlas@example.invalid"
+    draft = {"id": "TICKET", "pattern": r"OPS-\d+", "action": "remove", "exclusions": ["OPS-208"]}
+    response = client.post("/v1/admin/rules/test", headers=headers, json={"text": sample, "rule": draft})
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    result = response.json()
+    assert result["text"] == "🙂 , OPS-208; [EMAIL]"
+    assert [sample[a:b] for a, b in result["before_ranges"]] == ["OPS-314", "atlas@example.invalid"]
+    assert [result["text"][a:b] for a, b in result["after_ranges"]] == ["[EMAIL]"]
+    assert {"rule_id": "TICKET", "code": "task_id_match"} in result["warnings"]
+
+    broad = client.post("/v1/admin/rules/test", headers=headers, json={
+        "text": "Начало OPS-314 и конец",
+        "rule": {"id": "WIDE", "pattern": r"Начало.+конец"},
+    }).json()
+    assert {item["code"] for item in broad["warnings"] if item["rule_id"] == "WIDE"} == {
+        "greedy_wildcard", "task_id_match", "wide_match",
+    }
+
+
 def test_clean_provider_context_and_output(scenario, monkeypatch):
     client, _, _ = scenario
 

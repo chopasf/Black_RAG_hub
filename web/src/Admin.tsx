@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
 import { groupSources, type Source as SourceInfo } from "./sourceGroups";
 import KnowledgeCatalog from "./KnowledgeCatalog";
 import SourceWizard from "./SourceWizard";
@@ -42,6 +42,35 @@ type Rule = {
   action: "replace" | "remove" | "tail" | "hmac"; scope: "both" | "index" | "delivery";
   enabled: boolean; tail: number;
 };
+type MaskRange = [number, number];
+type MaskPreview = {
+  text: string;
+  before_ranges: MaskRange[];
+  after_ranges: MaskRange[];
+  matches: { rule_id: string; count: number; action: Rule["action"] }[];
+  warnings: { rule_id: string; code: keyof typeof maskWarnings }[];
+};
+
+const maskWarnings = {
+  greedy_wildcard: "Жадный шаблон .* или .+ может захватить соседний текст.",
+  task_id_match: "Правило затронуло идентификатор задачи. Проверьте, должно ли оно скрывать такие номера.",
+  wide_match: "Одно совпадение захватило не менее половины текста на этом этапе проверки.",
+};
+
+function HighlightedSample({ text, ranges }: { text: string; ranges: MaskRange[] }) {
+  // Python offsets count Unicode code points, including emoji.
+  const chars = Array.from(text);
+  let cursor = 0;
+  return <p className="excerpt mask-preview-text">
+    {ranges.map(([start, end]) => {
+      const prefix = chars.slice(cursor, start).join("");
+      cursor = end;
+      return <Fragment key={start}>{prefix}<mark>{chars.slice(start, end).join("")}</mark></Fragment>;
+    })}
+    {chars.slice(cursor).join("") || (chars.length === 0 ? "Пустой текст" : "")}
+  </p>;
+}
+
 const newRule: Rule = {
   id: "", pattern: "", flags: "", priority: 100, exclusions: [], action: "replace",
   scope: "both", enabled: true, tail: 4,
@@ -72,7 +101,7 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const [ruleNotice, setRuleNotice] = useState("");
   const [testScope, setTestScope] = useState<"delivery" | "index">("delivery");
   const [sample, setSample] = useState("");
-  const [masked, setMasked] = useState<string>();
+  const [masked, setMasked] = useState<MaskPreview>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploadSearch, setUploadSearch] = useState("");
@@ -788,7 +817,7 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
           <option value="__new">Добавить правило</option>
           {rules.map((rule) => <option value={rule.id} key={rule.id}>{rule.id}{rule.enabled ? "" : " · отключено"}</option>)}
         </select>
-        {draft && <form onSubmit={(event) => {
+        {draft && <form onChange={() => setMasked(undefined)} onSubmit={(event) => {
           event.preventDefault();
           void operate(async () => {
             const result = await load<{ requeued: number; missing_originals: string[] }>(
@@ -846,26 +875,45 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
         <h3>Тестер</h3>
         <form onSubmit={(event) => {
           event.preventDefault();
+          setMasked(undefined);
           void operate(async () => {
             const rule = draft ? { ...draft, exclusions: exclusions.split("\n").filter(Boolean) } : undefined;
-            const result = await load<{ text: string }>("rules/test", "POST", { text: sample, scope: testScope, rule });
-            setMasked(result?.text ?? "");
+            setMasked(await load<MaskPreview>("rules/test", "POST", { text: sample, scope: testScope, rule }));
           });
         }}>
           <label htmlFor="test-scope">Проверить обработку</label>
           <select id="test-scope" value={testScope}
-            onChange={(event) => setTestScope(event.target.value as "index" | "delivery")}>
+            disabled={busy} onChange={(event) => {
+              setTestScope(event.target.value as "index" | "delivery");
+              setMasked(undefined);
+            }}>
             <option value="delivery">При выдаче</option>
             <option value="index">При индексации</option>
           </select>
-          <label htmlFor="sample">До</label>
-          <textarea id="sample" value={sample} maxLength={10000} onChange={(event) => {
+          <label htmlFor="sample">Тестовый текст</label>
+          <textarea id="sample" value={sample} maxLength={10000} disabled={busy} onChange={(event) => {
             setSample(event.target.value);
             setMasked(undefined);
           }} />
           <button disabled={busy || !sample || Boolean(draft && (!draft.id || !draft.pattern))}>Проверить</button>
         </form>
-        {masked !== undefined && <div><h3>После</h3><p className="excerpt">{masked || "Пустой текст"}</p></div>}
+        {masked && <div aria-live="polite">
+          <div className="mask-preview-grid">
+            <div><h3>До</h3><HighlightedSample text={sample} ranges={masked.before_ranges} /></div>
+            <div><h3>После</h3><HighlightedSample text={masked.text} ranges={masked.after_ranges} /></div>
+          </div>
+          {masked.matches.length > 0 ? <ul>
+            {masked.matches.map((match) => <li key={match.rule_id}>
+              {match.rule_id} · совпадений: {match.count}{match.action === "remove" ? " · удалено" : ""}
+            </li>)}
+          </ul> : <p>Совпадений нет.</p>}
+          {masked.warnings.length > 0 && <div className="mask-preview-warnings">
+            <h3>Предупреждения</h3>
+            <ul>{masked.warnings.map(({ rule_id, code }) => <li key={`${rule_id}-${code}`}>
+              <strong>{rule_id}</strong> · {maskWarnings[code]}
+            </li>)}</ul>
+          </div>}
+        </div>}
       </article>}
     </section>
   );
