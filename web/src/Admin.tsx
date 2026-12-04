@@ -106,6 +106,7 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const [busy, setBusy] = useState(false);
   const [uploadSearch, setUploadSearch] = useState("");
   const [uploadType, setUploadType] = useState("");
+  const [groupSearch, setGroupSearch] = useState("");
   const [accountSearch, setAccountSearch] = useState("");
   const [accountGroup, setAccountGroup] = useState("");
   const [accountRole, setAccountRole] = useState("");
@@ -429,6 +430,7 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
   const uploadTypes = [...new Set(uploads.map((file) => fileType(file.name)))].sort();
   const shownUploads = uploads.filter((file) => matchesName(file.name, uploadSearch) &&
     (!uploadType || fileType(file.name) === uploadType));
+  const shownGroups = groups?.filter((group) => matchesName(group.name, groupSearch));
   const shownAccounts = accounts?.filter((account) => matchesName(account.username, accountSearch) &&
     (!accountGroup || (accountGroup === "none" ? account.group_id === null : account.group_id === accountGroup)) &&
     (!accountRole || account.role === accountRole));
@@ -508,12 +510,12 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
               </select>
             </label>
           </div>
-          <div className="scroll admin-list" role="region" aria-label="Загруженные файлы" tabIndex={0}><table>
-            <thead><tr><th>Файл</th><th>Статус</th><th>Попытки</th><th>Действие</th></tr></thead>
+          <div className="scroll admin-list upload-list" role="region" aria-label="Загруженные файлы" tabIndex={0}><table>
+            <thead><tr><th>Файл</th><th>Статус</th><th>Попытки</th><th className="table-action-column">Действия</th></tr></thead>
             <tbody>{shownUploads.length === 0 && <tr><td colSpan={4}>Файлы не найдены.</td></tr>}
               {shownUploads.map((file) => <tr key={file.job_id}><td><span className="list-name" title={file.name}>{file.name}</span></td>
               <td>{file.status}</td><td>{file.attempts}</td>
-              <td><div className="source-actions">
+              <td><div className="table-row-actions">
                 <button type="button" disabled={busy || file.status === "pending"}
                   onClick={() => {
                     setReplacement(file);
@@ -627,11 +629,17 @@ export default function Admin({ csrfToken }: { csrfToken: string | null }) {
             </div>
           </form>}
           {groupNotice && <p role="status">{groupNotice}</p>}
-          <div className="scroll"><table>
-            <thead><tr><th>Группа</th><th>Участники</th><th>Действие</th></tr></thead>
-            <tbody>{groups.map((group) => <tr key={group.id}>
-              <td>{group.name}</td><td>{group.member_count}</td>
-              <td><div className="source-actions">
+          <div className="list-filters">
+            <label>Поиск по названию группы
+              <input type="search" value={groupSearch} onChange={(event) => setGroupSearch(event.target.value)} />
+            </label>
+          </div>
+          <div className="scroll admin-list" role="region" aria-label="Группы доступа" tabIndex={0}><table>
+            <thead><tr><th>Группа</th><th>Участники</th><th className="table-action-column">Действия</th></tr></thead>
+            <tbody>{shownGroups?.length === 0 && <tr><td colSpan={3}>Группы не найдены.</td></tr>}
+              {shownGroups?.map((group) => <tr key={group.id}>
+              <td><span className="list-name" title={group.name}>{group.name}</span></td><td>{group.member_count}</td>
+              <td><div className="table-row-actions">
                 <button type="button" disabled={busy} onClick={() => { setGroupNotice(""); setEditingGroup(group); }}>Переименовать</button>
                 <button type="button" disabled={busy || group.member_count > 0}
                   title={group.member_count ? "Сначала переведите участников в другую группу" : undefined}

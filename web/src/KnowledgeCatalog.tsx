@@ -114,8 +114,8 @@ export default function KnowledgeCatalog({ sources, load }: { sources: Source[];
       {card.data.source_url && <p><a href={card.data.source_url} target="_blank" rel="noreferrer">Открыть оригинал ↗</a></p>}
       {current && <button type="button" className="delete-action" disabled={changing}
         onClick={() => void changePublication(null, current.id)}>Снять с публикации</button>}
-      <h3>История версий</h3>
-      <div className="scroll"><table>
+      <h3 className="version-history-title" id="version-history-title">История версий</h3>
+      <div className="scroll version-history" role="region" aria-labelledby="version-history-title" tabIndex={0}><table>
         <thead><tr><th>Версия</th><th>Последняя публикация</th><th>Статус</th><th>Фрагменты</th><th>Правила индексации</th><th>Действие</th></tr></thead>
         <tbody>{card.data.versions.map((version) => <tr key={version.id}>
           <th scope="row"><code title={version.id}>{version.id.slice(0, 8)}</code></th>
@@ -126,7 +126,7 @@ export default function KnowledgeCatalog({ sources, load }: { sources: Source[];
           <td>{version.id !== card.data?.current_version_id && (version.restorable ? (
             <button type="button" disabled={changing}
               onClick={() => void changePublication(version.id, card.data?.current_version_id ?? null)}>Опубликовать</button>
-          ) : "Недоступно")}</td>
+          ) : "Недоступно") || "—"}</td>
         </tr>)}</tbody>
       </table></div>
       {card.data.versions.length === 0 && <p>Сохранённых версий пока нет.</p>}

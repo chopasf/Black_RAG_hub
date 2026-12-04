@@ -354,7 +354,10 @@ function App() {
             <textarea id="question" value={query} onChange={(event) => setQuery(event.target.value)} maxLength={4000} required />
             <button disabled={busy || !query.trim() || Boolean(agentId && !agentIds.includes(agentId))}>Получить ответ</button>
           </form>
-          {busy && <p role="status">Выполняется запрос…</p>}
+          {busy && <p className="query-loading" role="status">
+            <span className="query-loading-label">Выполняется запрос</span>
+            <span className="query-loading-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+          </p>}
           {error && <p role="alert">{error}</p>}
           {answer && (
             <article>
